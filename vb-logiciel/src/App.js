@@ -15370,7 +15370,7 @@ const DocumentsView = ({
                         <>
                           <button
                             onClick={() => openTemplatePreview(doc.nom, (documentTemplates || {})[doc.nom])}
-                            className="p-1.5 text-gray-300 hover:text-violet-600 transition-colors opacity-0 group-hover:opacity-100"
+                            className="p-1.5 text-gray-400 hover:text-violet-600 transition-colors"
                             title="Prévisualiser les balises"
                           >
                             <Eye size={14} />
@@ -15409,7 +15409,7 @@ const DocumentsView = ({
                               });
                               setIsTemplateEditorOpen(true);
                             }}
-                            className="p-1.5 text-gray-300 hover:text-amber-500 transition-colors opacity-0 group-hover:opacity-100"
+                            className="p-1.5 text-gray-400 hover:text-amber-500 transition-colors"
                             title="Modifier les balises"
                           >
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
@@ -15421,7 +15421,8 @@ const DocumentsView = ({
                           setTargetToDelete({ id: doc.nom, type: 'template' });
                           setIsDeleteModalOpen(true);
                         }}
-                        className="p-1.5 text-gray-300 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100"
+                        className="p-1.5 text-gray-400 hover:text-red-500 transition-colors"
+                        title="Supprimer le modèle" aria-label={`Supprimer le modèle ${doc.nom}`}
                       >
                         <Trash2 size={14} />
                       </button>
@@ -28295,8 +28296,14 @@ export default function App() {
       modsData.forEach(m => {
         // Mapping schema : titre -> nom, file_url -> url, destination -> routing
         if (m.titre && m.file_url) {
+          // 01/12/2026 : plusieurs lignes peuvent porter le même nom (l'original de la bibliothèque + ses
+          // copies ajoutées dans des modules ou des groupes). On garde toujours l'ORIGINAL : sinon la carte
+          // pouvait lire une copie sans balises et le bouton « Modifier les balises » disparaissait.
+          const estOriginal = !m.module_id && !m.document_group_id;
+          if (templates[m.titre] && templates[m.titre]._original && !estOriginal) return;
           const parsedMeta = (typeof m.metadata === 'string' && m.metadata.startsWith('{')) ? JSON.parse(m.metadata) : (m.metadata || {});
           templates[m.titre] = {
+            _original: estOriginal,
             id: m.id,
             url: m.file_url,
             name: m.titre,
@@ -29723,6 +29730,21 @@ export default function App() {
     }
   };
 
+  // 01/12/2026 : un document de la bibliothèque ajouté dans un module garde les balises de l'original
+  // (même nom) — avant, la copie était créée SANS balises et le bénéficiaire recevait un document vide.
+  const metadataAvecBalises = (stepData) => {
+    const meta = (stepData && stepData.metadata && typeof stepData.metadata === 'object') ? stepData.metadata : {};
+    if (!stepData || stepData.type !== 'document') return stepData ? stepData.metadata : undefined;
+    const original = (documentTemplates || {})[stepData.title];
+    const om = original && original._original && original.metadata;
+    if (!om || om.has_visual_fields !== true) return stepData.metadata;
+    const repris = {};
+    ['has_visual_fields', 'visual_template_id', 'template_fields', 'signing_mode', 'signing_order', 'classification'].forEach(k => {
+      if (om[k] !== undefined) repris[k] = om[k];
+    });
+    return { ...meta, ...repris };
+  };
+
   const handleAddStepResource = async (templateId, stepData) => {
     if (!templateId) return;
 
@@ -29737,6 +29759,7 @@ export default function App() {
       destination: stepData.destination || 'client',
       ordre: moduleStepResources.filter(r => r.template_id === templateId).length + 1,
       ...(stepData.instructions ? { instructions: stepData.instructions } : {}),
+      ...(metadataAvecBalises(stepData) !== stepData.metadata ? { metadata: metadataAvecBalises(stepData) } : {}),
       ...(currentOrgId ? { organisation_id: currentOrgId } : {}),
     }]);
 
@@ -29764,6 +29787,7 @@ export default function App() {
       destination: stepData.destination || 'client',
       document_group_id: stepData.document_group_id || null,
       ordre: moduleStepResources.filter(r => r.module_id === moduleId && r.moment === moment).length + 1,
+      ...(metadataAvecBalises(stepData) !== stepData.metadata ? { metadata: metadataAvecBalises(stepData) } : {}),
       ...(currentOrgId ? { organisation_id: currentOrgId } : {}),
     }]).select().single();
     if (error) {
