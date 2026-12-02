@@ -133,6 +133,44 @@ async function upsertGoogleEvent(connection, ownerId, seance) {
   }
 }
 
+// 02/12/2026 : plus aucune ligne pour ce numéro (séance supprimée, ou numéros resserrés) → on retire
+// l'évènement correspondant des agendas Google (avant, il restait affiché en double).
+async function retirerEvenementsOrphelins(clientId, numeroSeance) {
+  const { data: evts } = await supabaseAdmin
+    .from('calendar_synced_events')
+    .select('id, owner_id, google_event_id')
+    .eq('client_id', clientId)
+    .eq('numero_seance', numeroSeance);
+  if (!evts || evts.length === 0) return 0;
+  const { data: conns } = await supabaseAdmin
+    .from('calendar_connections')
+    .select('*')
+    .eq('provider', 'google')
+    .in('owner_id', [...new Set(evts.map(e => String(e.owner_id)))]);
+  let retires = 0;
+  for (const e of evts) {
+    try {
+      const conn = (conns || []).find(c => String(c.owner_id) === String(e.owner_id));
+      if (conn && e.google_event_id) {
+        const accessToken = await ensureFreshAccessToken(conn);
+        const resp = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(e.google_event_id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
+          console.error('[calendar/sync-seance] suppression évènement échouée', resp.status);
+          continue; // on garde le lien pour réessayer plus tard
+        }
+      }
+      await supabaseAdmin.from('calendar_synced_events').delete().eq('id', e.id);
+      retires++;
+    } catch (err) {
+      console.error('[calendar/sync-seance] suppression évènement', err.message);
+    }
+  }
+  return retires;
+}
+
 // SÉCURITÉ (2026-10-12) : l'appelant doit être connecté, et avoir le droit sur ce client :
 // admin/formateur du même organisme, ou le client lui-même. Avant, n'importe qui sur Internet
 // pouvait déclencher la synchronisation de n'importe quelle séance.
@@ -194,7 +232,10 @@ module.exports = async (req, res) => {
       .eq('client_id', clientId)
       .eq('numero_seance', numeroSeance);
     if (rowsErr) throw rowsErr;
-    if (!rows || rows.length === 0) return res.status(200).json({ synced: 0 });
+    if (!rows || rows.length === 0) {
+      const removed = await retirerEvenementsOrphelins(clientId, numeroSeance);
+      return res.status(200).json({ synced: 0, removed });
+    }
 
     const first = rows[0];
     const withVisio = rows.find(r => parseMeta(r.metadata).lien_visio) || first;

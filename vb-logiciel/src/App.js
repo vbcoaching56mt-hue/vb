@@ -1619,6 +1619,57 @@ const planifierSyncAgenda = (clientId, numeroSeance) => {
   _agendaEnAttente[cle] = setTimeout(() => { delete _agendaEnAttente[cle]; syncSeanceToCalendar(clientId, numeroSeance); }, 1500);
 };
 
+// ── Ordre des séances d'UN bénéficiaire (02/12/2026) ─────────────────────────────────────────────
+// Flèches ↑ ↓ (formateur et administrateur) et numéros resserrés 1, 2, 3… (après une suppression, ou
+// avec le bouton « Remettre les numéros dans l'ordre »). Ne modifie QUE les lignes `sessions` de ce
+// bénéficiaire (numero_seance, et « Séance N » au début du nom) : jamais le module, jamais les autres
+// bénéficiaires. Dates, horaires, émargements et signatures restent tels quels.
+const numerosSeancesClient = (lignes) => [...new Set((lignes || [])
+  .filter(l => l && l.numero_seance != null && Number(l.numero_seance) > 0 && !l.is_administrative)
+  .map(l => Number(l.numero_seance)))].sort((a, b) => a - b);
+const seancesAvecTrous = (lignes) => numerosSeancesClient(lignes).some((n, i) => n !== i + 1);
+const reordonnerSeancesClient = async (clientId, numero = null, sens = null, moduleId = null) => {
+  if (!clientId) return { ok: false, change: false };
+  const { data: toutes, error } = await supabase.from('sessions').select('id, numero_seance, nom, is_administrative, module_id').eq('client_id', clientId);
+  if (error) { toast.error('Impossible de lire les séances : ' + error.message); return { ok: false, change: false }; }
+  // Seulement les séances du module ACTUEL (celles du planning) : celles d'un ancien module ne bougent pas.
+  const lignes = (toutes || []).filter(l => estDuModuleActuel(l, moduleId));
+  const ordre = numerosSeancesClient(lignes);
+  if (numero != null && sens) {
+    const i = ordre.indexOf(Number(numero));
+    const j = sens === 'haut' ? i - 1 : i + 1;
+    if (i < 0 || j < 0 || j >= ordre.length) return { ok: true, change: false };
+    [ordre[i], ordre[j]] = [ordre[j], ordre[i]];
+  }
+  const nouveau = new Map(ordre.map((ancien, k) => [ancien, k + 1]));
+  const renommer = (nom, ancien, n) => {
+    const m = /^(\s*S[ée]ance\s*)(\d+)/i.exec(nom || '');
+    return m && Number(m[2]) === ancien ? m[1] + n + nom.slice(m[0].length) : nom;
+  };
+  const aChanger = (lignes || [])
+    .filter(l => !l.is_administrative && l.numero_seance != null && nouveau.has(Number(l.numero_seance)) && nouveau.get(Number(l.numero_seance)) !== Number(l.numero_seance))
+    .map(l => {
+      const ancien = Number(l.numero_seance); const n = nouveau.get(ancien);
+      return { id: l.id, avant: { numero_seance: l.numero_seance, nom: l.nom }, apres: { numero_seance: n, nom: renommer(l.nom, ancien, n) } };
+    });
+  if (!aChanger.length) return { ok: true, change: false };
+  const faits = [];
+  for (const c of aChanger) {
+    const { error: e } = await supabase.from('sessions').update(c.apres).eq('id', c.id);
+    if (e) {
+      // Retour arrière : on remet ce qui avait déjà été changé, pour ne jamais laisser un ordre à moitié fait.
+      for (const f of faits.slice().reverse()) await supabase.from('sessions').update(f.avant).eq('id', f.id);
+      toast.error("Changement d'ordre impossible, rien n'a été modifié : " + e.message);
+      return { ok: false, change: faits.length > 0 };
+    }
+    faits.push(c);
+  }
+  // Google Agenda : met à jour les séances renumérotées (et retire l'évènement d'un numéro qui n'existe plus).
+  new Set([...aChanger.map(c => Number(c.avant.numero_seance)), ...aChanger.map(c => c.apres.numero_seance)])
+    .forEach(n => planifierSyncAgenda(clientId, n));
+  return { ok: true, change: true };
+};
+
 const EmargementModal = ({ isOpen, onClose, onSave, sessionTitle, signerRole = 'formateur' }) => {
   const fCanvasRef = useRef(null);
   const cCanvasRef = useRef(null);
@@ -5075,7 +5126,7 @@ const ClientDetailView = ({
   setViewingSession, handleDownloadPDF, updateSessionDate, updateSessionTime,
   onTimeChange, onSaveTimes, editedTimes, lastModifiedSessionId,
   setDocSettingsTarget, setIsDocSettingsOpen, setViewingDocId,
-  handleMoveSessionItem, handleSaveCorrection, handleAddAdminBloc,
+  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, handleAddAdminBloc,
   handleRegenerateVisualDocs, instantiateDocument, currentOrgId,
   groupes = [], onOpenGroupe = null,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null
@@ -5685,6 +5736,14 @@ const ClientDetailView = ({
     }
   };
 
+  // 02/12/2026 : ordre des séances (flèches ↑ ↓), propre à CE bénéficiaire.
+  const [ordreSeanceEnCours, setOrdreSeanceEnCours] = React.useState(false);
+  const changerOrdreSeance = async (numero, sens) => {
+    if (!handleReorderSeance || ordreSeanceEnCours) return;
+    setOrdreSeanceEnCours(true);
+    try { await handleReorderSeance(client.id, numero, sens); } finally { setOrdreSeanceEnCours(false); }
+  };
+
   const handleAddCustomSession = async () => {
     const nextNum = clientSessions.length + 1;
     const { error } = await supabase.from('sessions').insert([{
@@ -5707,6 +5766,7 @@ const ClientDetailView = ({
         const { error } = await supabase.from('sessions').delete().eq('id', id);
         if (error) { toast.error('Erreur suppression : ' + error.message); return; }
         if (fetchSessions) fetchSessions();
+        if (handleReorderSeance) await handleReorderSeance(client.id); // 02/12/2026 : pas de trou dans les numéros
       }
     );
   };
@@ -6688,8 +6748,16 @@ const ClientDetailView = ({
             </div>
           </div>
 
+          {handleReorderSeance && seancesAvecTrous(clientSessions) && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3">
+              <p className="text-xs font-bold text-amber-800">Les numéros des séances ne se suivent pas ({numerosSeancesClient(clientSessions).join(', ')}).</p>
+              <button type="button" disabled={ordreSeanceEnCours} onClick={() => changerOrdreSeance(null, null)}
+                className="text-xs font-black text-white bg-amber-600 hover:bg-amber-700 px-3 py-2 rounded-xl disabled:opacity-50">Remettre les numéros dans l'ordre (1, 2, 3…)</button>
+            </div>
+          )}
           <div className="space-y-6">
             {(() => {
+              const ordreNumsSeances = numerosSeancesClient(clientSessions);
               const grouped = clientSessions.reduce((acc, s) => {
                 const key = (s.numero_seance === null || s.numero_seance === undefined) ? 'Sans numéro' : s.numero_seance;
                 if (!acc[key]) acc[key] = { numero: s.numero_seance, items: [] };
@@ -6725,6 +6793,18 @@ const ClientDetailView = ({
                           <>
                             <div className="bg-white p-4 md:p-6 flex flex-wrap items-center justify-between gap-4 border-b border-gray-50">
                               <div className="flex items-center gap-4">
+                                {handleReorderSeance && !isAdminGroup && ordreNumsSeances.includes(Number(group.numero)) && (
+                                  <div className="flex flex-col gap-1">
+                                    <button type="button" onClick={() => changerOrdreSeance(group.numero, 'haut')}
+                                      disabled={ordreSeanceEnCours || ordreNumsSeances.indexOf(Number(group.numero)) === 0}
+                                      title="Monter cette séance" aria-label={`Monter la séance ${group.numero}`}
+                                      className="w-8 h-6 rounded-lg bg-gray-100 hover:bg-indigo-100 text-gray-600 hover:text-indigo-700 text-xs font-black disabled:opacity-25 disabled:hover:bg-gray-100">↑</button>
+                                    <button type="button" onClick={() => changerOrdreSeance(group.numero, 'bas')}
+                                      disabled={ordreSeanceEnCours || ordreNumsSeances.indexOf(Number(group.numero)) === ordreNumsSeances.length - 1}
+                                      title="Descendre cette séance" aria-label={`Descendre la séance ${group.numero}`}
+                                      className="w-8 h-6 rounded-lg bg-gray-100 hover:bg-indigo-100 text-gray-600 hover:text-indigo-700 text-xs font-black disabled:opacity-25 disabled:hover:bg-gray-100">↓</button>
+                                  </div>
+                                )}
                                 <div className={`w-12 h-12 rounded-2xl flex items-center justify-center font-black text-xl shadow-lg ${isAdminGroup ? 'bg-amber-500 text-white' : 'bg-indigo-600 text-white'}`}>
                                   {isAdminGroup ? <Archive size={22} /> : (group.numero ?? '?')}
                                 </div>
@@ -9057,7 +9137,7 @@ const AdminClientsView = ({
   handleDownloadPDF, updateSessionDate, updateSessionTime, onTimeChange, onSaveTimes,
   editedTimes, lastModifiedSessionId,
   setDocSettingsTarget, setIsDocSettingsOpen, setViewingDocId,
-  handleMoveSessionItem, handleSaveCorrection, handleAddAdminBloc,
+  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, handleAddAdminBloc,
   handleRegenerateVisualDocs, instantiateDocument, currentOrgId,
   groupes = [], onOpenGroupe = null,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null
@@ -9128,7 +9208,7 @@ const AdminClientsView = ({
           setDocSettingsTarget={setDocSettingsTarget}
           setIsDocSettingsOpen={setIsDocSettingsOpen}
           setViewingDocId={setViewingDocId}
-          handleMoveSessionItem={handleMoveSessionItem}
+          handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
           handleSaveCorrection={handleSaveCorrection}
           handleAddAdminBloc={handleAddAdminBloc}
           handleRegenerateVisualDocs={handleRegenerateVisualDocs}
@@ -10602,7 +10682,7 @@ const FormateurView = ({
   setIsSessionItemModalOpen, setTargetSessionForAddition, setViewingSession,
   handleSignDocument, setViewingDocId,
   clientSkills, fetchClientSkills, supabase, fetchDocuments,
-  handleMoveSessionItem, handleSaveCorrection, currentOrgId, handleAddCompletedExercise,
+  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, currentOrgId, handleAddCompletedExercise,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null, chargement = false
 }) => {
   const [editedTimes, setEditedTimes] = React.useState({});
@@ -10639,6 +10719,13 @@ const FormateurView = ({
   // qu'assignedClients juste au-dessus).
   const [formateurQuizResources, setFormateurQuizResources] = React.useState([]);
   const [formateurQuizResponses, setFormateurQuizResponses] = React.useState([]);
+  // 02/12/2026 : ordre des séances (flèches ↑ ↓), propre à chaque bénéficiaire.
+  const [ordreSeanceEnCoursF, setOrdreSeanceEnCoursF] = React.useState(false);
+  const changerOrdreSeanceF = async (clientId, numero, sens) => {
+    if (!handleReorderSeance || ordreSeanceEnCoursF) return;
+    setOrdreSeanceEnCoursF(true);
+    try { await handleReorderSeance(clientId, numero, sens); } finally { setOrdreSeanceEnCoursF(false); }
+  };
   const [formateurQAssignments, setFormateurQAssignments] = React.useState([]); // 26/11/2026
   const ctxQuestionnairesPdfF = React.useContext(ConventionsContext) || {};
   React.useEffect(() => {
@@ -11536,6 +11623,13 @@ const FormateurView = ({
                             <span className="mr-1.5">➕</span> Ajouter une séance
                           </button>
                         )}
+                        {handleReorderSeance && seancesAvecTrous(clientSessions) && (
+                          <button type="button" disabled={ordreSeanceEnCoursF} onClick={() => changerOrdreSeanceF(client.id, null, null)}
+                            title="Les numéros des séances ne se suivent pas"
+                            className="bg-amber-50 text-amber-700 hover:bg-amber-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-all border border-amber-200 disabled:opacity-50">
+                            Remettre les numéros dans l'ordre (1, 2, 3…)
+                          </button>
+                        )}
                       </div>
 
                       <div className="mb-4 flex flex-wrap gap-2"></div>
@@ -11561,6 +11655,7 @@ const FormateurView = ({
                                   fillGroupSchedule(acc[key], s);
                                   return acc;
                                 }, {});
+                                const ordreNumsF = numerosSeancesClient(clientSessions); // 02/12/2026
 
                                 return (
                                   <DndContext
@@ -11586,6 +11681,18 @@ const FormateurView = ({
                                             <div className="flex items-center gap-2 text-xs">
                                               <Layout size={12} className="text-indigo-600" />
                                               <span>SÉANCE {group.numero}{group.nom && !/^s[ée]ance\s*\d+$/i.test(String(group.nom).trim()) ? ` : ${group.nom}` : ''}</span>
+                                              {handleReorderSeance && ordreNumsF.includes(Number(group.numero)) && (
+                                                <span className="inline-flex gap-1 ml-1">
+                                                  <button type="button" onClick={() => changerOrdreSeanceF(client.id, group.numero, 'haut')}
+                                                    disabled={ordreSeanceEnCoursF || ordreNumsF.indexOf(Number(group.numero)) === 0}
+                                                    title="Monter cette séance" aria-label={`Monter la séance ${group.numero}`}
+                                                    className="w-6 h-6 rounded-md bg-white border border-indigo-100 text-indigo-600 hover:bg-indigo-50 font-black disabled:opacity-25">↑</button>
+                                                  <button type="button" onClick={() => changerOrdreSeanceF(client.id, group.numero, 'bas')}
+                                                    disabled={ordreSeanceEnCoursF || ordreNumsF.indexOf(Number(group.numero)) === ordreNumsF.length - 1}
+                                                    title="Descendre cette séance" aria-label={`Descendre la séance ${group.numero}`}
+                                                    className="w-6 h-6 rounded-md bg-white border border-indigo-100 text-indigo-600 hover:bg-indigo-50 font-black disabled:opacity-25">↓</button>
+                                                </span>
+                                              )}
                                               {isGroupOver && fActiveId && (
                                                 <span className="ml-2 text-[11px] font-black text-indigo-500 bg-indigo-100 px-2 py-0.5 rounded-full animate-pulse">Déposer ici</span>
                                               )}
@@ -30580,6 +30687,15 @@ export default function App() {
     }
   };
 
+  // 02/12/2026 : ordre des séances d'un bénéficiaire (voir reordonnerSeancesClient).
+  const handleReorderSeance = async (clientId, numero = null, sens = null) => {
+    const moduleDuClient = (clients.find(c => String(c.id) === String(clientId)) || {}).module_id ?? null;
+    const r = await reordonnerSeancesClient(clientId, numero, sens, moduleDuClient);
+    if (r.change) await fetchSessions();
+    if (r.ok && r.change) toast.success(numero != null ? 'Ordre des séances mis à jour.' : "Numéros des séances remis dans l'ordre (1, 2, 3…).");
+    return r;
+  };
+
   const handleAddAdminBloc = async (clientId) => {
     const hasAdminBloc = sessions.some(s => s.client_id === clientId && s.is_administrative);
     if (hasAdminBloc) {
@@ -30674,6 +30790,8 @@ export default function App() {
           }
         }
         await fetchSessions();
+        // 02/12/2026 : si une séance entière a disparu, les numéros suivants se resserrent (pas de trou).
+        await handleReorderSeance(session.client_id);
       } else {
         toast.error("Erreur suppression: " + delError.message);
       }
@@ -33322,7 +33440,7 @@ export default function App() {
             setDocSettingsTarget={setDocSettingsTarget}
             setIsDocSettingsOpen={setIsDocSettingsOpen}
             setViewingDocId={setViewingDocId}
-            handleMoveSessionItem={handleMoveSessionItem}
+            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
             handleSaveCorrection={handleSaveCorrection}
             handleAddAdminBloc={handleAddAdminBloc}
             handleRegenerateVisualDocs={handleRegenerateVisualDocs}
@@ -33550,7 +33668,7 @@ export default function App() {
             setViewingDocId={setViewingDocId}
             supabase={supabase}
             fetchDocuments={fetchDocuments}
-            handleMoveSessionItem={handleMoveSessionItem}
+            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
             handleSaveCorrection={handleSaveCorrection}
             handleAddCompletedExercise={handleAddCompletedExercise}
             depotsNonLus={depotsNonLus}
