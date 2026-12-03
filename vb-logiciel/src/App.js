@@ -18153,6 +18153,7 @@ const ClientDocumentsView = ({ supabase, currentUserId, clients, documents, fetc
       .then(({ data }) => { if (data) setQuestionnaireResponses(data); });
   }, [currentUserId, supabase]);
   const moduleId = currentClient?.module_id;
+  const [nbSupports, setNbSupports] = React.useState(0); // 03/12/2026 : supports de formation (avant tout « return »)
 
   // AJOUT (2026-09-18) : le parcours est-il terminé pour CE client ? Détermine si les documents,
   // questionnaires et exercices de FIN de parcours doivent être accessibles (voir isModuleCompletedForClient
@@ -19548,6 +19549,8 @@ const ClientDocumentsView = ({ supabase, currentUserId, clients, documents, fetc
         </div>
       )}
 
+      <SupportsFormation currentUserId={currentUserId} moduleId={moduleDuClient(clients, currentUserId)} nomClient={currentClient?.nom_complet || currentClient?.nom || ''} onCount={setNbSupports} />
+
       {(finResources.length > 0 || visibleExtraFinDocs.length > 0) && (
         <div className="bg-white rounded-3xl shadow-sm border border-gray-100 p-6">
           <div className="flex items-center gap-3 mb-5">
@@ -19598,7 +19601,7 @@ const ClientDocumentsView = ({ supabase, currentUserId, clients, documents, fetc
         </div>
       )}
 
-      {!hasAnything && (
+      {!hasAnything && !nbSupports && (
         <div className="text-center py-16 text-gray-400">
           <FileText size={48} className="mx-auto mb-4 text-gray-200" />
           <p className="font-bold text-gray-600">Aucun document pour le moment</p>
@@ -19654,6 +19657,151 @@ const ClientDocumentsView = ({ supabase, currentUserId, clients, documents, fetc
           orgNom={orgSettings?.nom || ''}
         />
       )}
+    </div>
+  );
+};
+
+// ─── 03/12/2026 : « Supports de ma formation » (onglet Documents du bénéficiaire) ──────────────────
+// Tous les documents des séances de son module (supports, énoncés d'exercices), téléchargeables un par
+// un ou tous ensemble dans un fichier .zip. Ceux d'une séance à venir deviennent disponibles le jour de
+// la séance (même règle que « Mes séances »), puis le restent. Lecture seule : rien n'est modifié.
+const urlSupportSeance = (s) => {
+  let m = s && s.metadata;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (_) { m = {}; } }
+  m = m || {};
+  return s.file_url_signed || s.signed_pdf_url || m.file_url_signed || s.file_url || s.ressource_url || null;
+};
+const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
+  const [lignes, setLignes] = React.useState([]);
+  const [zipEnCours, setZipEnCours] = React.useState(false);
+  React.useEffect(() => {
+    if (!currentUserId) return undefined;
+    let annule = false;
+    supabase.from('sessions').select('*').eq('client_id', currentUserId)
+      .then(({ data, error }) => { if (!annule && !error && data) setLignes(data); }, () => {});
+    return () => { annule = true; };
+  }, [currentUserId]);
+  const aujourdhui = localTodayISO();
+  const seances = React.useMemo(() => {
+    const parNumero = new Map();
+    lignes.filter(s => s && s.numero_seance != null && Number(s.numero_seance) >= 1 && !s.is_administrative && estDuModuleActuel(s, moduleId))
+      .forEach(s => {
+        const n = Number(s.numero_seance);
+        if (!parNumero.has(n)) parNumero.set(n, { numero: n, date: null, items: [] });
+        const g = parNumero.get(n);
+        const d = s.date ? String(s.date).slice(0, 10) : null;
+        if (d && (!g.date || d > g.date)) g.date = d;
+        g.items.push(s);
+      });
+    return Array.from(parNumero.values()).sort((a, b) => a.numero - b.numero).map(g => ({
+      numero: g.numero,
+      date: g.date,
+      disponible: !g.date || g.date <= aujourdhui,
+      docs: g.items
+        .filter(s => (s.type_activite === 'document' || /^exercice$/i.test(String(s.type_activite || ''))) && urlSupportSeance(s))
+        .sort((a, b) => (a.position || 0) - (b.position || 0))
+        .map(s => ({
+          id: s.id,
+          titre: s.ressource_titre || String(s.nom || '').split(' - ').slice(1).join(' - ') || s.nom || 'Document',
+          url: urlSupportSeance(s),
+          exercice: /^exercice$/i.test(String(s.type_activite || '')),
+        })),
+    })).filter(g => g.docs.length > 0);
+  }, [lignes, moduleId, aujourdhui]);
+  const disponibles = seances.filter(g => g.disponible).flatMap(g => g.docs.map(d => ({ ...d, numero: g.numero })));
+  const total = seances.reduce((n, g) => n + g.docs.length, 0);
+  React.useEffect(() => { if (onCount) onCount(total); }, [total, onCount]);
+  if (!total) return null;
+  const dateCourte = (d) => { const [y, m, j] = String(d).split('-'); return `${j}/${m}${y !== String(new Date().getFullYear()) ? '/' + y : ''}`; };
+  const toutTelecharger = async () => {
+    if (zipEnCours || !disponibles.length) return;
+    setZipEnCours(true);
+    const idToast = 'zip-supports';
+    try {
+      const { default: PizZip } = await import('pizzip');
+      const zip = new PizZip();
+      const noms = new Set();
+      let echecs = 0;
+      for (let i = 0; i < disponibles.length; i++) {
+        const d = disponibles[i];
+        toast.loading(`Préparation des supports… ${i + 1}/${disponibles.length}`, { id: idToast });
+        try {
+          const blob = await lireFichierStockage(d.url);
+          const ext = (String(d.url).split('?')[0].split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          let base = `Séance ${d.numero} - ${nettoyerNomFichier(d.titre) || 'Document'}`.slice(0, 120).trim();
+          if (ext && base.toLowerCase().endsWith('.' + ext)) base = base.slice(0, -(ext.length + 1));
+          const avecExt = (b) => (ext && ext.length <= 5 ? `${b}.${ext}` : b);
+          let nom = avecExt(base); let k = 2;
+          while (noms.has(nom.toLowerCase())) { nom = avecExt(`${base} (${k})`); k++; }
+          noms.add(nom.toLowerCase());
+          zip.file(nom, await blob.arrayBuffer());
+        } catch (e) {
+          echecs++;
+          console.warn('[supports] document non récupéré :', d.titre, e && e.message);
+        }
+      }
+      if (!noms.size) throw new Error("aucun document n'a pu être récupéré");
+      const fichier = zip.generate({ type: 'blob', compression: 'DEFLATE' });
+      const lien = URL.createObjectURL(fichier);
+      const a = document.createElement('a');
+      a.href = lien;
+      a.download = `${nomTelechargement('Supports de formation', nomClient || '')}.zip`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(lien), 5000);
+      if (echecs) toast.error(`${echecs} document(s) n'ont pas pu être ajoutés au fichier .zip.`, { id: idToast, duration: 7000 });
+      else toast.success('Supports téléchargés.', { id: idToast });
+    } catch (e) {
+      toast.error('Téléchargement impossible : ' + ((e && e.message) || e), { id: idToast });
+    } finally {
+      setZipEnCours(false);
+    }
+  };
+  return (
+    <div className="bg-white rounded-3xl shadow-sm border border-gray-100 p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-2 h-6 bg-indigo-500 rounded-full shrink-0"></div>
+          <h2 className="font-bold text-gray-900 text-lg">📚 Supports de ma formation</h2>
+        </div>
+        {disponibles.length > 1 && (
+          <button type="button" onClick={toutTelecharger} disabled={zipEnCours}
+            className="shrink-0 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold disabled:opacity-50">
+            <Download size={15} /> {zipEnCours ? 'Préparation…' : `Tout télécharger (${disponibles.length})`}
+          </button>
+        )}
+      </div>
+      <p className="text-xs text-gray-500 mb-5">Les documents de vos séances, à garder. Ceux d'une prochaine séance seront disponibles le jour de la séance.</p>
+      <div className="space-y-4">
+        {seances.map(g => (
+          <div key={g.numero}>
+            <p className="text-xs font-black text-gray-400 uppercase tracking-widest mb-2">
+              Séance {g.numero}{g.date ? ` · ${new Date(g.date + 'T12:00:00').toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}` : ''}
+            </p>
+            <div className="space-y-2">
+              {g.docs.map(d => (
+                <div key={d.id} className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 ${g.disponible ? 'border-gray-100 bg-gray-50/50' : 'border-gray-100 bg-gray-50 opacity-60'}`}>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-lg shrink-0">{d.exercice ? '⚙️' : '📄'}</span>
+                    <div className="min-w-0">
+                      <p className="font-bold text-gray-800 text-sm break-words">{d.titre}</p>
+                      <p className="text-[11px] text-gray-400 uppercase font-black">{d.exercice ? 'Exercice' : 'Document'}</p>
+                    </div>
+                  </div>
+                  {g.disponible ? (
+                    <button type="button" onClick={() => handleDownloadNamedFile({ url: d.url, nom: d.titre }, nomClient || '')}
+                      aria-label={`Télécharger ${d.titre}`}
+                      className="shrink-0 inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg border bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100">
+                      <Download size={13} /> Télécharger
+                    </button>
+                  ) : (
+                    <span className="shrink-0 text-xs font-bold px-3 py-1.5 rounded-lg bg-gray-100 text-gray-400">🔒 Disponible le {dateCourte(g.date)}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 };
