@@ -19742,11 +19742,27 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
     })).filter(g => g.docs.length > 0);
   }, [lignes, moduleId, aujourdhui]);
   const disponibles = seances.filter(g => g.disponible).flatMap(g => g.docs.map(d => ({ ...d, numero: g.numero })));
+  // 03/12/2026 : « Tout télécharger » seulement à la FIN de la formation (toutes les séances terminées) ;
+  // avant, téléchargement document par document, au fur et à mesure des séances.
+  const formationTerminee = React.useMemo(() => {
+    const parNumero = new Map();
+    lignes.filter(s => s && s.numero_seance != null && Number(s.numero_seance) >= 1 && !s.is_administrative && estDuModuleActuel(s, moduleId))
+      .forEach(s => {
+        const n = Number(s.numero_seance);
+        if (!parNumero.has(n)) parNumero.set(n, { date: null, fin: null });
+        const g = parNumero.get(n);
+        const d = s.date ? String(s.date).slice(0, 10) : null;
+        if (d && (!g.date || d > g.date)) { g.date = d; g.fin = s.heure_fin || null; }
+        else if (d && d === g.date && s.heure_fin && (!g.fin || String(s.heure_fin) > String(g.fin))) g.fin = s.heure_fin;
+      });
+    const liste = Array.from(parNumero.values());
+    return liste.length > 0 && liste.every(g => seanceTerminee(g.date, g.fin));
+  }, [lignes, moduleId, aujourdhui]); // eslint-disable-line react-hooks/exhaustive-deps
   const total = seances.reduce((n, g) => n + g.docs.length, 0);
   React.useEffect(() => { if (onCount) onCount(total); }, [total, onCount]);
   if (!total) return null;
   const toutTelecharger = async () => {
-    if (zipEnCours || !disponibles.length) return;
+    if (zipEnCours || !disponibles.length || !formationTerminee) return;
     setZipEnCours(true);
     const idToast = 'zip-supports';
     try {
@@ -19795,11 +19811,14 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
           <div className="w-2 h-6 bg-indigo-500 rounded-full shrink-0"></div>
           <h2 className="font-bold text-gray-900 text-lg">📚 Supports de ma formation</h2>
         </div>
-        {disponibles.length > 1 && (
+        {formationTerminee && disponibles.length > 1 && (
           <button type="button" onClick={toutTelecharger} disabled={zipEnCours}
             className="shrink-0 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold disabled:opacity-50">
             <Download size={15} /> {zipEnCours ? 'Préparation…' : `Tout télécharger (${disponibles.length})`}
           </button>
+        )}
+        {!formationTerminee && total > 1 && (
+          <span className="shrink-0 text-xs font-bold px-3 py-2 rounded-xl bg-gray-100 text-gray-400">🔒 « Tout télécharger » à la fin de la formation</span>
         )}
       </div>
       <p className="text-xs text-gray-500 mb-5">Les documents de vos séances, à garder. Les documents d'une séance deviennent disponibles une fois la séance terminée.</p>
