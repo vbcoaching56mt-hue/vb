@@ -5082,6 +5082,28 @@ const localTodayISO = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
+// 03/12/2026 : documents de séance du stagiaire (« Mes séances » et « Supports de ma formation ») : ils ne
+// s'ouvrent qu'une fois la séance TERMINÉE — le jour même après l'heure de fin, sinon à partir du lendemain.
+// Une séance sans date reste verrouillée. (Les émargements et documents à signer gardent leur propre règle.)
+const seanceTerminee = (date, heureFin) => {
+  if (!date) return false;
+  const d = String(date).slice(0, 10);
+  const t = localTodayISO();
+  if (d < t) return true;
+  if (d > t) return false;
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(heureFin || ''));
+  if (!m) return false;
+  const now = new Date();
+  return now.getHours() * 60 + now.getMinutes() >= Number(m[1]) * 60 + Number(m[2]);
+};
+const libelleSupportVerrouille = (date, heureFin) => {
+  if (!date) return 'Disponible après la séance';
+  const d = String(date).slice(0, 10);
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(heureFin || ''));
+  if (d === localTodayISO() && m) return `Disponible aujourd'hui à ${m[1].padStart(2, '0')}h${m[2]}`;
+  const [y, mo, j] = d.split('-');
+  return `Disponible après la séance du ${j}/${mo}${y !== String(new Date().getFullYear()) ? '/' + y : ''}`;
+};
 const signatureLockFor = (sessionDate, numero) => {
   const n = Number(numero);
   const isSeance = numero !== null && numero !== undefined && Number.isFinite(n) && n >= 1;
@@ -17194,6 +17216,15 @@ const SessionsView = ({
     if (session.type_activite === 'document') {
       const signedUrl = session.file_url_signed || session.signed_pdf_url || metadata.file_url_signed;
       const docUrl = signedUrl || session.file_url || session.ressource_url;
+      // 03/12/2026 : un document de séance ne s'ouvre qu'une fois la séance terminée (voir seanceTerminee).
+      const finSeance = (group && group.fin) || session.heure_fin;
+      if (!signedUrl && !seanceTerminee(sessionDate, finSeance)) {
+        return (
+          <div className="flex flex-wrap gap-2 items-center justify-end w-full">
+            <span className="text-xs font-bold px-3 py-1.5 rounded-lg border bg-gray-50 text-gray-400 border-gray-100">🔒 {libelleSupportVerrouille(sessionDate, finSeance)}</span>
+          </div>
+        );
+      }
       return (
         <div className="flex flex-wrap gap-2 items-center justify-end w-full">
           <button
@@ -19687,16 +19718,18 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
     lignes.filter(s => s && s.numero_seance != null && Number(s.numero_seance) >= 1 && !s.is_administrative && estDuModuleActuel(s, moduleId))
       .forEach(s => {
         const n = Number(s.numero_seance);
-        if (!parNumero.has(n)) parNumero.set(n, { numero: n, date: null, items: [] });
+        if (!parNumero.has(n)) parNumero.set(n, { numero: n, date: null, fin: null, items: [] });
         const g = parNumero.get(n);
         const d = s.date ? String(s.date).slice(0, 10) : null;
-        if (d && (!g.date || d > g.date)) g.date = d;
+        if (d && (!g.date || d > g.date)) { g.date = d; g.fin = s.heure_fin || null; }
+        else if (d && d === g.date && s.heure_fin && (!g.fin || String(s.heure_fin) > String(g.fin))) g.fin = s.heure_fin;
         g.items.push(s);
       });
     return Array.from(parNumero.values()).sort((a, b) => a.numero - b.numero).map(g => ({
       numero: g.numero,
       date: g.date,
-      disponible: !g.date || g.date <= aujourdhui,
+      fin: g.fin,
+      disponible: seanceTerminee(g.date, g.fin),
       docs: g.items
         .filter(s => (s.type_activite === 'document' || /^exercice$/i.test(String(s.type_activite || ''))) && urlSupportSeance(s))
         .sort((a, b) => (a.position || 0) - (b.position || 0))
@@ -19712,7 +19745,6 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
   const total = seances.reduce((n, g) => n + g.docs.length, 0);
   React.useEffect(() => { if (onCount) onCount(total); }, [total, onCount]);
   if (!total) return null;
-  const dateCourte = (d) => { const [y, m, j] = String(d).split('-'); return `${j}/${m}${y !== String(new Date().getFullYear()) ? '/' + y : ''}`; };
   const toutTelecharger = async () => {
     if (zipEnCours || !disponibles.length) return;
     setZipEnCours(true);
@@ -19770,7 +19802,7 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
           </button>
         )}
       </div>
-      <p className="text-xs text-gray-500 mb-5">Les documents de vos séances, à garder. Ceux d'une prochaine séance seront disponibles le jour de la séance.</p>
+      <p className="text-xs text-gray-500 mb-5">Les documents de vos séances, à garder. Les documents d'une séance deviennent disponibles une fois la séance terminée.</p>
       <div className="space-y-4">
         {seances.map(g => (
           <div key={g.numero}>
@@ -19794,7 +19826,7 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
                       <Download size={13} /> Télécharger
                     </button>
                   ) : (
-                    <span className="shrink-0 text-xs font-bold px-3 py-1.5 rounded-lg bg-gray-100 text-gray-400">🔒 Disponible le {dateCourte(g.date)}</span>
+                    <span className="shrink-0 text-xs font-bold px-3 py-1.5 rounded-lg bg-gray-100 text-gray-400">🔒 {libelleSupportVerrouille(g.date, g.fin)}</span>
                   )}
                 </div>
               ))}
