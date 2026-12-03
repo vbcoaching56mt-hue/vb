@@ -16,6 +16,7 @@
 
 const { createClient } = require('@supabase/supabase-js');
 const crypto = require('crypto');
+const { traiterFinParcours } = require('./_finParcours'); // 03/12/2026 : relance « Fin de bilan »
 
 // SÉCURITÉ (2026-10-12) : seuls les déclenchements planifiés de Vercel sont acceptés. Vercel
 // envoie automatiquement l'en-tête "Authorization: Bearer <CRON_SECRET>" dès que la variable
@@ -350,10 +351,36 @@ module.exports = async (req, res) => {
       if (!cacheOrganismes[orgId]) cacheOrganismes[orgId] = await infosOrganisme(supabase, orgId);
       return cacheOrganismes[orgId];
     };
+    // 03/12/2026 : envoi d'un email (relance « Fin de bilan », voir _finParcours.js).
+    const envoyerResend = async (message) => {
+      if (!resendApiKey) { console.warn('[automation] RESEND_API_KEY manquante, simulation pour :', message.to); return { ok: true }; }
+      try {
+        const r = await fetchResend('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${resendApiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(message),
+        });
+        if (r.ok) return { ok: true };
+        const e = await r.json().catch(() => ({}));
+        return { ok: false, error: e.message || `Resend erreur HTTP ${r.status}` };
+      } catch (e) { return { ok: false, error: 'Erreur réseau Resend : ' + e.message }; }
+    };
 
     // ── 3. Traiter chaque relance ─────────────────────────────────────────────
     for (const setting of settings) {
       const triggerSessions = [];
+
+      // 03/12/2026 : « Fin de bilan » — X jours après la dernière séance, au bénéficiaire et à son formateur.
+      if (setting.trigger_type === 'fin_parcours') {
+        try {
+          const organisme = await organismeDe(setting.organisation_id);
+          const r = await traiterFinParcours({ supabase, setting, clients, sessions, modulesList, todayStr, accesDifferes, organisme, expediteur: expediteurPour(organisme.nom), envoyer: envoyerResend });
+          sent += r.envoyes; results.push(...r.resultats);
+        } catch (e) {
+          console.warn('[automation/process] fin de bilan :', e.message);
+        }
+        continue;
+      }
 
       if (setting.trigger_type === 'reminder_before_session') {
         // Sessions ayant lieu dans |delay_days| jours

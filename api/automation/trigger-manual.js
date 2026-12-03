@@ -27,6 +27,7 @@
 //     process.js).
 
 const { createClient } = require('@supabase/supabase-js');
+const { traiterFinParcours } = require('./_finParcours'); // 03/12/2026 : relance « Fin de bilan »
 
 const supabaseAdmin = createClient(
   process.env.SUPABASE_URL,
@@ -201,8 +202,10 @@ module.exports = async (req, res) => {
     const dejaEnFile = new Set(); // audit 04/11/2026 : un seul e-mail par relance et par client pour ce clic
     const debugSettingsInfo = []; // MARQUEUR DE DEBUG TEMPORAIRE (2026-07-28) — à retirer ensuite.
     const debugSessionInfo = []; // MARQUEUR DE DEBUG TEMPORAIRE (2026-07-29) — à retirer ensuite.
+    const reglagesFinParcours = []; // 03/12/2026 : traités à part (voir _finParcours.js)
     for (const setting of activeSettings) {
       let targetSessions = [];
+      if (setting.trigger_type === 'fin_parcours') { reglagesFinParcours.push(setting); continue; }
       let debugDs = null;
 
       if (setting.trigger_type === 'reminder_before_session') {
@@ -306,10 +309,38 @@ module.exports = async (req, res) => {
       }
     }
 
+    // 03/12/2026 : relance « Fin de bilan » (bénéficiaires dont la dernière séance date de X jours).
+    let sentFin = 0, simulatedFin = 0;
+    for (const setting of reglagesFinParcours) {
+      try {
+        const orgFin = await infosOrganisme(supabaseAdmin, organisationId);
+        const envoyer = async (message) => {
+          if (!resendApiKey) { simulatedFin++; return { ok: true }; }
+          try {
+            const r = await fetchResend('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${resendApiKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(message),
+            });
+            if (r.ok) { sentFin++; return { ok: true }; }
+            const e = await r.json().catch(() => ({}));
+            return { ok: false, error: e.message || `HTTP ${r.status}` };
+          } catch (e) { return { ok: false, error: e.message }; }
+        };
+        await traiterFinParcours({
+          supabase: supabaseAdmin, setting: { ...setting, organisation_id: organisationId },
+          clients: (clients || []).map(c => ({ ...c, organisation_id: organisationId })), sessions, modulesList,
+          todayStr, accesDifferes, organisme: orgFin, expediteur: expediteurPour(orgFin.nom), envoyer,
+        });
+      } catch (e) {
+        console.warn('[automation/trigger-manual] fin de bilan :', e.message);
+      }
+    }
+
     if (emailQueue.length === 0) {
       return res.status(200).json({
-        sent: 0, simulated: 0,
-        message: "Aucun email à envoyer aujourd'hui (aucune séance correspondante).",
+        sent: sentFin, simulated: simulatedFin,
+        ...(sentFin + simulatedFin === 0 ? { message: "Aucun email à envoyer aujourd'hui (aucune séance correspondante)." } : {}),
       });
     }
 
@@ -390,7 +421,7 @@ module.exports = async (req, res) => {
 
     const failed = debugSendResults.filter(r => !r.ok).length;
     if (failed) console.warn('[automation/trigger-manual] envois échoués :', debugSendResults.filter(r => !r.ok));
-    return res.status(200).json({ sent, simulated, failed });
+    return res.status(200).json({ sent: sent + sentFin, simulated: simulated + simulatedFin, failed });
   } catch (err) {
     console.error('[automation/trigger-manual]', err);
     return res.status(500).json({ error: 'Erreur interne lors de l\'envoi des relances.' });

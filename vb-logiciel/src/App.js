@@ -1229,6 +1229,13 @@ const moduleDuClient = (clients, clientId) => {
   const c = (clients || []).find(x => String(x.id) === String(clientId));
   return c ? (c.module_id ?? null) : null;
 };
+// 03/12/2026 : document de FIN de parcours d'un bénéficiaire → caché au formateur tant que le parcours de ce
+// bénéficiaire n'est pas terminé (toutes les séances datées, la dernière aujourd'hui ou passée), comme pour
+// le bénéficiaire lui-même. Il apparaît chez les deux le jour de la dernière séance.
+const docFinPasEncoreOuvert = (d, sessions, clients) => {
+  if (!d || !d.user_id || !docDeFinVerrouille(d, false)) return false;
+  return !isModuleCompletedForClient(d.user_id, sessions, moduleDuClient(clients, d.user_id));
+};
 // LOT B (2026-10-21) : progression = part des séances du module actuel réellement faites. Une séance
 // est faite quand tout ce que le client doit y signer est signé ; sans signature attendue, quand sa date
 // est passée. (Avant : compteur incrémenté à chaque signature, divisé par 10 par défaut.)
@@ -1627,6 +1634,28 @@ const planifierSyncAgenda = (clientId, numeroSeance) => {
 const numerosSeancesClient = (lignes) => [...new Set((lignes || [])
   .filter(l => l && l.numero_seance != null && Number(l.numero_seance) > 0 && !l.is_administrative)
   .map(l => Number(l.numero_seance)))].sort((a, b) => a - b);
+// 02/12/2026 : supprimer une SÉANCE ENTIÈRE d'un bénéficiaire (tous ses éléments), en une seule fois.
+// Refusé si un élément est signé ou si un exercice a été rendu (rien n'est jamais perdu).
+// Ne concerne que ce bénéficiaire et son module actuel : jamais le module, jamais les autres.
+const elementsSeanceClient = (lignes, numero, moduleId) => (lignes || []).filter(l => l && !l.is_administrative
+  && l.numero_seance != null && Number(l.numero_seance) === Number(numero) && estDuModuleActuel(l, moduleId));
+const supprimerSeanceClient = async (clientId, numero, moduleId = null) => {
+  const { data: toutes, error } = await supabase.from('sessions').select('*').eq('client_id', clientId);
+  if (error) { toast.error('Vérification impossible, suppression annulée : ' + error.message); return { ok: false }; }
+  const elements = elementsSeanceClient(toutes, numero, moduleId);
+  if (!elements.length) return { ok: true, supprimes: 0 };
+  if (elements.some(elementSeanceCommence)) {
+    toast.error(`La séance ${numero} contient un élément signé ou un exercice rendu : elle est conservée. Vous pouvez supprimer un par un les éléments pas encore commencés.`, { duration: 8000 });
+    return { ok: false };
+  }
+  const ids = elements.map(e => e.id);
+  const { data: supprimes, error: eDel } = await supabase.from('sessions').delete().in('id', ids).select('id');
+  if (eDel) { toast.error('Suppression impossible : ' + eDel.message); return { ok: false }; }
+  const n = (supprimes || []).length;
+  if (n < ids.length) toast.error(`${ids.length - n} élément(s) n'ont pas pu être supprimés.`);
+  planifierSyncAgenda(clientId, Number(numero)); // Google Agenda : l'évènement de ce numéro est retiré
+  return { ok: n > 0, supprimes: n };
+};
 const seancesAvecTrous = (lignes) => numerosSeancesClient(lignes).some((n, i) => n !== i + 1);
 const reordonnerSeancesClient = async (clientId, numero = null, sens = null, moduleId = null) => {
   if (!clientId) return { ok: false, change: false };
@@ -5126,7 +5155,7 @@ const ClientDetailView = ({
   setViewingSession, handleDownloadPDF, updateSessionDate, updateSessionTime,
   onTimeChange, onSaveTimes, editedTimes, lastModifiedSessionId,
   setDocSettingsTarget, setIsDocSettingsOpen, setViewingDocId,
-  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, handleAddAdminBloc,
+  handleMoveSessionItem, handleReorderSeance = null, handleDeleteSeance = null, handleSaveCorrection, handleAddAdminBloc,
   handleRegenerateVisualDocs, instantiateDocument, currentOrgId,
   groupes = [], onOpenGroupe = null,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null
@@ -6817,6 +6846,11 @@ const ClientDetailView = ({
                                   </h4>
                                   <p className="text-xs text-gray-400 font-bold uppercase tracking-widest">{isAdminGroup ? '7 jours avant la Séance 1' : 'Planification globale'}</p>
                                 </div>
+                                {handleDeleteSeance && !isAdminGroup && ordreNumsSeances.includes(Number(group.numero)) && (
+                                  <button type="button" onClick={() => handleDeleteSeance(client.id, group.numero)}
+                                    title="Supprimer cette séance" aria-label={`Supprimer la séance ${group.numero}`}
+                                    className="p-2 rounded-xl text-gray-400 hover:text-red-600 hover:bg-red-50 transition-all"><Trash2 size={16} /></button>
+                                )}
                               </div>
 
                               <div className="flex flex-wrap items-center gap-4 bg-gray-50 p-3 rounded-2xl border border-gray-100">
@@ -9137,7 +9171,7 @@ const AdminClientsView = ({
   handleDownloadPDF, updateSessionDate, updateSessionTime, onTimeChange, onSaveTimes,
   editedTimes, lastModifiedSessionId,
   setDocSettingsTarget, setIsDocSettingsOpen, setViewingDocId,
-  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, handleAddAdminBloc,
+  handleMoveSessionItem, handleReorderSeance = null, handleDeleteSeance = null, handleSaveCorrection, handleAddAdminBloc,
   handleRegenerateVisualDocs, instantiateDocument, currentOrgId,
   groupes = [], onOpenGroupe = null,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null
@@ -9208,7 +9242,7 @@ const AdminClientsView = ({
           setDocSettingsTarget={setDocSettingsTarget}
           setIsDocSettingsOpen={setIsDocSettingsOpen}
           setViewingDocId={setViewingDocId}
-          handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
+          handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance} handleDeleteSeance={handleDeleteSeance}
           handleSaveCorrection={handleSaveCorrection}
           handleAddAdminBloc={handleAddAdminBloc}
           handleRegenerateVisualDocs={handleRegenerateVisualDocs}
@@ -10682,7 +10716,7 @@ const FormateurView = ({
   setIsSessionItemModalOpen, setTargetSessionForAddition, setViewingSession,
   handleSignDocument, setViewingDocId,
   clientSkills, fetchClientSkills, supabase, fetchDocuments,
-  handleMoveSessionItem, handleReorderSeance = null, handleSaveCorrection, currentOrgId, handleAddCompletedExercise,
+  handleMoveSessionItem, handleReorderSeance = null, handleDeleteSeance = null, handleSaveCorrection, currentOrgId, handleAddCompletedExercise,
   depotsNonLus = [], estPro = false, nomUtilisateur = '', onDepotsVus = null, ongletInitial = null, onOngletInitialUtilise = null, chargement = false
 }) => {
   const [editedTimes, setEditedTimes] = React.useState({});
@@ -10748,8 +10782,8 @@ const FormateurView = ({
   // (assigned_formateur_id = ce formateur). Le champ est posé par instantiateDocument quand
   // la destination inclut le formateur (visFormateur=true).
   const myAdminDocs = React.useMemo(() =>
-    (documents || []).filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d)),
-    [documents, currentUserId]
+    (documents || []).filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d) && !docFinPasEncoreOuvert(d, sessions, clients)),
+    [documents, currentUserId, sessions, clients]
   );
   const pendingDocsCount = myAdminDocs.filter(d => !d.signe_par_formateur).length;
   const nomsGroupesDocs = useNomsGroupes(currentOrgId); // signature en lot (2026-10-23)
@@ -11692,6 +11726,11 @@ const FormateurView = ({
                                                     title="Descendre cette séance" aria-label={`Descendre la séance ${group.numero}`}
                                                     className="w-6 h-6 rounded-md bg-white border border-indigo-100 text-indigo-600 hover:bg-indigo-50 font-black disabled:opacity-25">↓</button>
                                                 </span>
+                                              )}
+                                              {handleDeleteSeance && ordreNumsF.includes(Number(group.numero)) && (
+                                                <button type="button" onClick={() => handleDeleteSeance(client.id, group.numero)}
+                                                  title="Supprimer cette séance" aria-label={`Supprimer la séance ${group.numero}`}
+                                                  className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-white border border-red-100 text-red-400 hover:text-red-600 hover:bg-red-50"><Trash2 size={12} /></button>
                                               )}
                                               {isGroupOver && fActiveId && (
                                                 <span className="ml-2 text-[11px] font-black text-indigo-500 bg-indigo-100 px-2 py-0.5 rounded-full animate-pulse">Déposer ici</span>
@@ -16269,7 +16308,7 @@ const NotificationBell = ({ sessions, documents, clients, userRole, currentUserI
       if (weekSessions.length > 0) notifs.push({ type: 'info', message: `${weekSessions.length} séance${weekSessions.length > 1 ? 's' : ''} cette semaine`, action: 'calendrier' });
     } else if (userRole === 'formateur') {
       const myClientIds = clients.filter(c => c.formateur_id === currentUserId).map(c => c.id);
-      const pendingDocs = documents.filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !d.signe_par_formateur && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d));
+      const pendingDocs = documents.filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !d.signe_par_formateur && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d) && !docFinPasEncoreOuvert(d, sessions, clients));
       if (pendingDocs.length > 0) notifs.push({ type: 'warning', message: `${pendingDocs.length} document${pendingDocs.length > 1 ? 's' : ''} à signer`, action: 'clients' });
       // Exercices rendus par un client, pas encore corrigés — visibilité auparavant nulle en dehors
       // d'aller ouvrir chaque client une par une pour vérifier.
@@ -16804,7 +16843,7 @@ const FormateurAccueilView = ({ formateurs, clients, sessions, documents, curren
   const weekSessions = sessions.filter(s => myClientIds.includes(s.client_id) && s.date > today && s.date <= in7Days);
   const todayGroups = regrouperParSeance(todaySessions);
   const weekGroups = regrouperParSeance(weekSessions);
-  const pendingDocs = documents.filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !d.signe_par_formateur && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d));
+  const pendingDocs = documents.filter(d => d.assigned_formateur_id === currentUserId && d.visible_formateur !== false && !d.signe_par_formateur && !isBlockedBySigningOrder(d, 'formateur') && !isDossierDoc(d) && !docFinPasEncoreOuvert(d, sessions, clients));
   // Exercices rendus par un client mais pas encore corrigés — auparavant on ne le voyait qu'en
   // ouvrant chaque client une par une dans "Mes Clients". On le remonte ici, bien visible.
   const pendingCorrections = sessions.filter(s =>
@@ -23023,12 +23062,13 @@ const getInitials = (name) => {
 // ==========================================
 // AUTOMATION SETTINGS VIEW
 // ==========================================
-const KNOWN_TRIGGER_TYPES = ['no_signature', 'reminder_before_session', 'welcome'];
+const KNOWN_TRIGGER_TYPES = ['no_signature', 'reminder_before_session', 'welcome', 'fin_parcours'];
 
 const TRIGGER_LABELS = {
   no_signature: 'Relance émargement non signé',
   reminder_before_session: 'Rappel avant séance',
   welcome: 'Email de bienvenue',
+  fin_parcours: 'Fin de bilan (documents de fin + questionnaire de satisfaction)',
 };
 
 const getTriggerLabel = (type) => TRIGGER_LABELS[type] || type;
@@ -23078,6 +23118,21 @@ const TAG_DEFINITIONS = {
     example: 'D-2026-014',
     description: "Le numéro de dossier du client, si renseigné dans sa fiche.",
   },
+  '{{documents_fin}}': {
+    label: 'Documents de fin à signer',
+    example: '• Attestation de fin de bilan',
+    description: 'La liste des documents de fin de parcours que le bénéficiaire doit encore signer (relance « Fin de bilan »).',
+  },
+  '{{questionnaires_fin}}': {
+    label: 'Questionnaires de fin à remplir',
+    example: '• Questionnaire de satisfaction',
+    description: 'La liste des questionnaires de fin de parcours pas encore remplis, comme le questionnaire de satisfaction (relance « Fin de bilan »).',
+  },
+  '{{date_derniere_seance}}': {
+    label: 'Date de la dernière séance',
+    example: 'mardi 2 février 2027',
+    description: 'La date de la dernière séance du parcours, écrite en toutes lettres (relance « Fin de bilan »).',
+  },
   '{{module_name}}': {
     label: 'Nom du module / de la formation',
     example: 'Bilan de compétences',
@@ -23089,6 +23144,13 @@ const TRIGGER_VARS = {
   no_signature: ['{{client_name}}', '{{session_title}}', '{{session_date}}', '{{session_time}}', '{{session_number}}', '{{numero_dossier}}', '{{module_name}}'],
   reminder_before_session: ['{{client_name}}', '{{session_title}}', '{{session_date}}', '{{session_time}}', '{{session_number}}', '{{numero_dossier}}', '{{module_name}}'],
   welcome: ['{{client_name}}', '{{numero_dossier}}', '{{module_name}}'],
+  fin_parcours: ['{{client_name}}', '{{module_name}}', '{{documents_fin}}', '{{questionnaires_fin}}', '{{date_derniere_seance}}', '{{numero_dossier}}'],
+};
+// 03/12/2026 : texte proposé pour la relance « Fin de bilan » (modifiable avant d'enregistrer).
+const MODELE_FIN_PARCOURS = {
+  delay_days: 1,
+  email_subject: 'Fin de votre bilan : derniers documents à signer',
+  email_body: "Bonjour {{client_name}},\n\nVotre parcours « {{module_name}} » est maintenant terminé. Merci pour votre confiance !\n\nPour clôturer votre dossier, merci de signer ces derniers documents :\n{{documents_fin}}\n\nMerci aussi de prendre quelques minutes pour répondre au questionnaire de satisfaction :\n{{questionnaires_fin}}\n\nTout se trouve dans votre espace SkorUp, onglet Documents.\n\nBonne continuation !",
 };
 
 // Balises pour les types personnalisés (ajouté 2026-07-29) : depuis que ces relances sont
@@ -24304,12 +24366,18 @@ function AutomationSettingsView({ supabase, currentOrgId }) {
               <label className="block text-xs font-semibold text-gray-500 mb-1">Type de déclencheur</label>
               <select
                 value={form.trigger_type}
-                onChange={e => setForm(f => ({ ...f, trigger_type: e.target.value }))}
+                onChange={e => setForm(f => {
+                  const t = e.target.value;
+                  // 03/12/2026 : « Fin de bilan » → texte proposé si le sujet et le corps sont encore vides.
+                  if (t === 'fin_parcours' && !f.email_subject.trim() && !f.email_body.trim()) return { ...f, ...MODELE_FIN_PARCOURS, trigger_type: t };
+                  return { ...f, trigger_type: t };
+                })}
                 className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-violet-300"
               >
                 <option value="no_signature">Relance émargement non signé</option>
                 <option value="reminder_before_session">Rappel avant séance</option>
                 <option value="welcome">Email de bienvenue (nouveau client)</option>
+                <option value="fin_parcours">Fin de bilan : documents de fin + questionnaire de satisfaction</option>
                 <option value="__custom__">+ Type personnalisé…</option>
               </select>
               {form.trigger_type === '__custom__' && (
@@ -24329,6 +24397,8 @@ function AutomationSettingsView({ supabase, currentOrgId }) {
                     ? 'Délai après la séance (jours)'
                     : form.trigger_type === 'reminder_before_session'
                     ? 'Jours avant la séance'
+                    : form.trigger_type === 'fin_parcours'
+                    ? 'Jours après la dernière séance (1 = le lendemain)'
                     : 'Jours après la création du compte'}
                 </label>
                 <input
@@ -24542,6 +24612,8 @@ function AutomationSettingsView({ supabase, currentOrgId }) {
                       ? `${s.delay_days} jour${s.delay_days > 1 ? 's' : ''} avant la séance`
                       : s.trigger_type === 'welcome'
                       ? `Envoyé ${s.delay_days} jour${s.delay_days > 1 ? 's' : ''} après la création du compte`
+                      : s.trigger_type === 'fin_parcours'
+                      ? `Envoyé ${s.delay_days} jour${s.delay_days > 1 ? 's' : ''} après la dernière séance, au bénéficiaire et à son formateur`
                       : (() => {
                           // Relance personnalisée : décrire précisément la règle configurée
                           // (module / séance / avant-après / jours / condition signature) — ajouté 2026-07-29.
@@ -29327,7 +29399,10 @@ export default function App() {
     // ── Destination "Les deux" : créer aussi un document pour le formateur ──
     // Le formateur voit le document dans sa section "Documents administratifs" et peut le signer
     const resourceDestination = templateResource.destination || 'client';
-    if (resourceDestination === 'both' && client.formateur_id) {
+    // 03/12/2026 : plus de copie séparée quand le document du bénéficiaire est déjà attribué au formateur
+    // (modèle avec balises ou document simple) : UN seul document, signé par le bénéficiaire et le formateur.
+    const dejaAttribueAuFormateur = !!(docId && assignedFormateurId && ((hasVisualFields && visualTemplateId) || classification !== 'a_generer'));
+    if (resourceDestination === 'both' && client.formateur_id && !dejaAttribueAuFormateur) {
       try {
         // Anti-doublon formateur
         const { data: existingFDoc } = await supabase.from('documents')
@@ -30685,6 +30760,33 @@ export default function App() {
     } else {
       toast.error("Erreur lors du déplacement : " + error.message);
     }
+  };
+
+  // 02/12/2026 : supprimer une séance entière (bouton 🗑 sur « Séance N »), voir supprimerSeanceClient.
+  const handleDeleteSeance = (clientId, numero) => {
+    const client = clients.find(c => String(c.id) === String(clientId));
+    const moduleId = client ? (client.module_id ?? null) : null;
+    const elements = elementsSeanceClient(sessions.filter(s => String(s.client_id) === String(clientId)), numero, moduleId);
+    if (!elements.length) return;
+    if (elements.some(elementSeanceCommence)) {
+      toast.error(`La séance ${numero} contient un élément signé ou un exercice rendu : elle ne peut pas être supprimée. Vous pouvez supprimer un par un les éléments pas encore commencés.`, { duration: 8000 });
+      return;
+    }
+    const liste = elements.map(e => `« ${e.ressource_titre || String(e.nom || '').split(' - ').slice(1).join(' - ') || e.nom || 'Élément'} »`).join(', ');
+    showAppConfirm(`Supprimer la séance ${numero} ?`,
+      `Seront supprimés : ${liste}. Les séances suivantes seront renumérotées. Cette action est irréversible.`,
+      async () => {
+        hideAppConfirm();
+        const r = await supprimerSeanceClient(clientId, numero, moduleId);
+        if (!r.ok) { await fetchSessions(); return; }
+        if (client) {
+          await supabase.from('clients').update({ seances_totales: Math.max(0, (client.seances_totales || 0) - 1) }).eq('id', client.id);
+          await fetchUtilisateurs();
+        }
+        await fetchSessions();
+        toast.success(`Séance ${numero} supprimée.`);
+        await handleReorderSeance(clientId); // les numéros suivants se resserrent
+      });
   };
 
   // 02/12/2026 : ordre des séances d'un bénéficiaire (voir reordonnerSeancesClient).
@@ -33440,7 +33542,7 @@ export default function App() {
             setDocSettingsTarget={setDocSettingsTarget}
             setIsDocSettingsOpen={setIsDocSettingsOpen}
             setViewingDocId={setViewingDocId}
-            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
+            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance} handleDeleteSeance={handleDeleteSeance}
             handleSaveCorrection={handleSaveCorrection}
             handleAddAdminBloc={handleAddAdminBloc}
             handleRegenerateVisualDocs={handleRegenerateVisualDocs}
@@ -33668,7 +33770,7 @@ export default function App() {
             setViewingDocId={setViewingDocId}
             supabase={supabase}
             fetchDocuments={fetchDocuments}
-            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance}
+            handleMoveSessionItem={handleMoveSessionItem} handleReorderSeance={handleReorderSeance} handleDeleteSeance={handleDeleteSeance}
             handleSaveCorrection={handleSaveCorrection}
             handleAddCompletedExercise={handleAddCompletedExercise}
             depotsNonLus={depotsNonLus}
