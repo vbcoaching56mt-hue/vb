@@ -3421,7 +3421,7 @@ const StepResourceModal = ({ isOpen, onClose, onSave, pedagogicalResources, docu
     let q = supabase.from('module_step_resources').select('id, titre, metadata, module_id').eq('type', 'questionnaire');
     if (currentOrgId) q = q.eq('organisation_id', currentOrgId);
     q.then(({ data }) => {
-      setQExistants((data || []).filter(r => r.module_id === null || r.module_id === undefined)
+      setQExistants((data || []).filter(r => (r.module_id === null || r.module_id === undefined) && parseQMeta(r).pour_formateur_fin !== true)
         .sort((a, b) => (a.titre || '').localeCompare(b.titre || '', 'fr', { sensitivity: 'base' })));
     });
   }, [isOpen, type, supabase, currentOrgId]);
@@ -5268,7 +5268,7 @@ const ClientDetailView = ({
     });
     return Array.from(byId.values());
   }, [clientQuestionnaireResources, clientQAssignments, clientQuestionnaireResponses, orgQuestionnaires]);
-  const sendableQuestionnaires = orgQuestionnaires.filter(q => !displayedQuestionnaires.some(d => String(d.id) === String(q.id)));
+  const sendableQuestionnaires = orgQuestionnaires.filter(q => !displayedQuestionnaires.some(d => String(d.id) === String(q.id)) && metaQuestionnaire(q).pour_formateur_fin !== true);
   const handleSendQuestionnaire = async () => {
     const q = orgQuestionnaires.find(o => String(o.id) === String(qToSend));
     if (!q) return;
@@ -6651,6 +6651,7 @@ const ClientDetailView = ({
 
       {activeTab === 'questionnaires' && (
         <div className="space-y-4">
+          <FormulairesFormateur clients={[client]} sessions={sessions} clientId={client.id} mode="admin" formateurs={formateurs} />
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-bold text-gray-800 flex items-center gap-2">📝 Questionnaires & Quiz du parcours</h3>
             <div className="flex items-center gap-3">
@@ -11308,6 +11309,7 @@ const FormateurView = ({
 
                   {formateurClientTab === 'quiz' && (
                     <div className="space-y-3">
+                      <FormulairesFormateur clients={clients} sessions={sessions} clientId={client.id} currentUserId={currentUserId} mode="fiche" />
                       {(() => {
                         // 26/11/2026 : tous les questionnaires du bénéficiaire (module, envoyés, déjà remplis),
                         // chacun téléchargeable en PDF une fois rempli.
@@ -14383,6 +14385,8 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
   const [qSeuilReussite, setQSeuilReussite] = React.useState(50);
   const [qDescription, setQDescription] = React.useState('');
   const [qClosingMessage, setQClosingMessage] = React.useState('');
+  const [qPourFormateur, setQPourFormateur] = React.useState(false); // 07/12/2026 : formulaire du formateur en fin de bilan
+  const [qFormateurModules, setQFormateurModules] = React.useState([]); // … seulement pour ces modules
 
   const fetchQTemplates = React.useCallback(async () => {
     if (!currentOrgId) return;
@@ -14458,6 +14462,8 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
           seuilReussite: qIsQuiz ? qSeuilReussite : undefined,
           description: qDescription.trim() || undefined,
           closingMessage: qClosingMessage.trim() || undefined,
+          pour_formateur_fin: qPourFormateur || undefined,
+          pour_formateur_modules: qPourFormateur ? qFormateurModules : undefined,
         }),
         module_id: null,
         organisation_id: currentOrgId,
@@ -14483,7 +14489,7 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
       }
       toast.success(editingQId ? `Questionnaire mis à jour${nbModulesMaj ? ` (et dans ${nbModulesMaj} module${nbModulesMaj > 1 ? 's' : ''})` : ''}.` : 'Questionnaire créé.');
       setQName(''); setQQuestions([]); setEditingQId(null); setShowQBuilder(false); setQCopieDe(null);
-      setQIsQuiz(false); setQSeuilReussite(50); setQDescription(''); setQClosingMessage('');
+      setQIsQuiz(false); setQSeuilReussite(50); setQDescription(''); setQClosingMessage(''); setQPourFormateur(false); setQFormateurModules([]);
       await fetchQTemplates();
     } catch (e) { console.error('[handleSaveQTemplate] exception:', e); toast.error('Erreur inattendue : ' + e.message); }
   };
@@ -14496,6 +14502,8 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
     setQSeuilReussite(meta.seuilReussite ?? 50);
     setQDescription(meta.description || '');
     setQClosingMessage(meta.closingMessage || '');
+    setQPourFormateur(meta.pour_formateur_fin === true);
+    setQFormateurModules(Array.isArray(meta.pour_formateur_modules) ? meta.pour_formateur_modules.map(String) : []);
     setEditingQId(q.id);
     setShowQBuilder(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -14521,6 +14529,8 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
     setQSeuilReussite(meta.seuilReussite ?? 50);
     setQDescription(meta.description || '');
     setQClosingMessage(meta.closingMessage || '');
+    setQPourFormateur(false);
+    setQFormateurModules([]);
     setEditingQId(null);
     setQCopieDe(q.titre || 'Questionnaire');
     setShowQBuilder(true);
@@ -14599,7 +14609,7 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
                 </button>
               )}
               <button
-                onClick={() => { setShowQBuilder(v => !v); if (editingQId || qCopieDe) { setEditingQId(null); setQCopieDe(null); setQName(''); setQQuestions([]); setQIsQuiz(false); setQSeuilReussite(50); setQDescription(''); setQClosingMessage(''); } }}
+                onClick={() => { setShowQBuilder(v => !v); if (editingQId || qCopieDe) { setEditingQId(null); setQCopieDe(null); setQName(''); setQQuestions([]); setQIsQuiz(false); setQSeuilReussite(50); setQDescription(''); setQClosingMessage(''); setQPourFormateur(false); setQFormateurModules([]); } }}
                 className="flex items-center gap-2 bg-violet-700 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-sm hover:bg-violet-800 transition-all"
               >
                 <Plus size={13} /> {showQBuilder && !editingQId ? 'Annuler' : 'Nouveau questionnaire'}
@@ -14720,6 +14730,26 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
                   </div>
                 </div>
 
+                <label className="flex items-start gap-2 bg-indigo-50 border border-indigo-100 rounded-xl px-3 py-2.5 cursor-pointer">
+                  <input type="checkbox" checked={qPourFormateur} onChange={e => setQPourFormateur(e.target.checked)} className="mt-0.5 accent-indigo-600" aria-label="À remplir par le formateur à la fin de chaque bilan" />
+                  <span className="text-xs text-indigo-900"><b>👤 À remplir par le formateur à la fin de chaque bilan</b><br />Il apparaît chez le formateur le jour de la dernière séance de chacun de ses bénéficiaires. Le bénéficiaire ne le voit jamais.</span>
+                </label>
+                {qPourFormateur && (
+                  <div className="bg-indigo-50/60 border border-indigo-100 rounded-xl px-3 py-2.5 -mt-1">
+                    <p className="text-xs font-bold text-indigo-900 mb-1.5">Pour quels modules ?</p>
+                    <div className="flex flex-col gap-1">
+                      {(modules || []).map(m => (
+                        <label key={m.id} className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                          <input type="checkbox" className="accent-indigo-600" aria-label={`Module ${m.nom}`}
+                            checked={qFormateurModules.includes(String(m.id))}
+                            onChange={e => setQFormateurModules(prev => e.target.checked ? [...prev, String(m.id)] : prev.filter(x => x !== String(m.id)))} />
+                          {m.nom}
+                        </label>
+                      ))}
+                    </div>
+                    {qFormateurModules.length === 0 && <p className="text-[11px] font-bold text-amber-700 mt-1.5">Cochez au moins un module.</p>}
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-black text-violet-700 uppercase tracking-widest mb-1.5">Message de fin (facultatif)</label>
                   <textarea
@@ -14736,7 +14766,7 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
                       : `Indiquez la bonne réponse de ${qQuestions.map((q, i) => (qManqueBonneReponse(q) ? `Q${i + 1}` : null)).filter(Boolean).join(', ')}, ou décochez « Question notée ».`}
                   </p>
                 )}
-                <button onClick={handleSaveQTemplate} disabled={!qName.trim() || qQuestions.length === 0 || (qIsQuiz && qQuizInvalide(qQuestions))}
+                <button onClick={handleSaveQTemplate} disabled={!qName.trim() || qQuestions.length === 0 || (qIsQuiz && qQuizInvalide(qQuestions)) || (qPourFormateur && qFormateurModules.length === 0)}
                   className="w-full bg-violet-700 hover:bg-violet-800 text-white font-black py-3 rounded-xl transition-all disabled:opacity-50">
                   {editingQId ? '✓ Mettre à jour le questionnaire' : '✓ Enregistrer le questionnaire'}
                 </button>
@@ -14761,6 +14791,7 @@ const QuestionnairesView = ({ supabase, currentOrgId, clients, formateurs, modul
                               <div>
                                 <p className="font-bold text-gray-900 text-sm">{q.titre}</p>
                                 <p className="text-xs text-gray-500">{nbQ} question{nbQ > 1 ? 's' : ''} · {qMeta.isQuiz ? 'Quiz noté' : 'Questionnaire'}</p>
+                                {qMeta.pour_formateur_fin === true && <p className="text-[11px] font-bold text-indigo-700 mt-0.5">👤 Rempli par le formateur · fin de bilan{Array.isArray(qMeta.pour_formateur_modules) && qMeta.pour_formateur_modules.length ? ` (${qMeta.pour_formateur_modules.map(id => ((modules || []).find(m => String(m.id) === String(id)) || {}).nom).filter(Boolean).join(', ')})` : ''}</p>}
                               </div>
                             </div>
                             <div className="flex gap-1">
@@ -16900,6 +16931,8 @@ const FormateurAccueilView = ({ formateurs, clients, sessions, documents, curren
           <p className="text-xs text-gray-400 mt-1 font-black uppercase tracking-widest">Exercices à corriger</p>
         </div>
       </div>
+
+      <FormulairesFormateur clients={clients} sessions={sessions} currentUserId={currentUserId} mode="accueil" />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
@@ -19853,6 +19886,97 @@ const SupportsFormation = ({ currentUserId, moduleId, nomClient, onCount }) => {
           </div>
         ))}
       </div>
+    </div>
+  );
+};
+
+// ─── 07/12/2026 : formulaires remplis par le FORMATEUR à la fin de chaque bilan ─────────────────────
+// Un questionnaire de la bibliothèque coché « À remplir par le formateur à la fin de chaque bilan »
+// (metadata.pour_formateur_fin) apparaît chez le formateur le jour de la dernière séance de chacun de ses
+// bénéficiaires (accueil + fiche du bénéficiaire, onglet Questionnaires) — jamais chez le bénéficiaire.
+// Seulement pour les modules cochés dans le questionnaire (metadata.pour_formateur_modules).
+// Réponses : table questionnaires_formateur_reponses (une par questionnaire et par bénéficiaire), visibles
+// par l'administrateur (fiche client, PDF) et par le formateur qui l'a rempli.
+// mode : 'accueil' (formateur, seulement ce qui reste à remplir), 'fiche' (formateur), 'admin' (lecture).
+const formulairePourModule = (q, moduleId) => {
+  const liste = metaQuestionnaire(q).pour_formateur_modules;
+  return !Array.isArray(liste) || liste.length === 0 || liste.map(String).includes(String(moduleId));
+};
+const FormulairesFormateur = ({ clients = [], sessions = [], clientId = null, currentUserId = null, mode = 'fiche', formateurs = [] }) => {
+  const ctx = React.useContext(ConventionsContext) || {};
+  const [formulaires, setFormulaires] = React.useState([]);
+  const [reponses, setReponses] = React.useState([]);
+  const [aRemplir, setARemplir] = React.useState(null);
+  const concernes = React.useMemo(() => (clients || []).filter(c => (clientId != null
+    ? String(c.id) === String(clientId)
+    : String(c.formateur_id) === String(currentUserId))), [clients, clientId, currentUserId]);
+  const ids = concernes.map(c => String(c.id)).sort().join(',');
+  const charger = React.useCallback(async () => {
+    const { data: qs } = await supabase.from('module_step_resources').select('id, titre, metadata, organisation_id')
+      .eq('type', 'questionnaire').is('module_id', null);
+    setFormulaires((qs || []).filter(q => { const m = metaQuestionnaire(q); return m.pour_formateur_fin === true && Array.isArray(m.questions) && m.questions.length > 0; }));
+    if (!ids) { setReponses([]); return; }
+    const { data, error } = await supabase.from('questionnaires_formateur_reponses').select('*').in('client_id', ids.split(','));
+    setReponses(error ? [] : (data || []));
+  }, [ids]);
+  React.useEffect(() => { charger(); }, [charger]);
+  if (!formulaires.length || !concernes.length) return null;
+  const nomDe = (c) => c.nom_complet || c.nom || c.nomcomplet_client || 'Bénéficiaire';
+  const lignes = concernes.flatMap(c => formulaires.filter(q => formulairePourModule(q, c.module_id)).map(q => ({
+    c, q,
+    rep: reponses.find(r => String(r.client_id) === String(c.id) && String(r.questionnaire_id) === String(q.id)) || null,
+    fini: isModuleCompletedForClient(c.id, sessions, c.module_id),
+  })));
+  const visibles = mode === 'accueil' ? lignes.filter(l => l.fini && !l.rep) : lignes;
+  if (!visibles.length) return null;
+  const jour = (d) => (d ? new Date(d).toLocaleDateString('fr-FR') : '');
+  const envoyer = async (answers) => {
+    const { q, c } = aRemplir;
+    const { error } = await supabase.from('questionnaires_formateur_reponses').insert([{
+      organisation_id: c.organisation_id || ctx.currentOrgId || q.organisation_id,
+      questionnaire_id: q.id, client_id: c.id, formateur_id: currentUserId,
+      responses: answers, completed_at: new Date().toISOString(),
+    }]);
+    if (error) { toast.error("Le formulaire n'a pas pu être envoyé : " + error.message); throw error; }
+    toast.success('✅ Formulaire envoyé.');
+    await charger();
+  };
+  const pdf = (l) => telechargerQuestionnaireRempliPdf({ questionnaire: l.q, reponse: { responses: l.rep.responses, completed_at: l.rep.completed_at }, nomClient: nomDe(l.c), nomOrganisme: ctx.orgSettings?.nom });
+  const nomFormateur = (id) => ((formateurs || []).find(f => String(f.id) === String(id)) || {}).nom || '';
+  return (
+    <div className={mode === 'accueil' ? 'bg-white rounded-2xl border border-indigo-100 shadow-sm overflow-hidden' : 'bg-indigo-50/50 border border-indigo-100 rounded-2xl overflow-hidden'}>
+      <div className="px-5 py-3 border-b border-indigo-100">
+        <h2 className="font-bold text-gray-900 text-sm">👤 {mode === 'admin' ? 'Formulaires remplis par le formateur' : mode === 'accueil' ? 'Formulaires de fin de bilan à remplir' : 'À remplir par vous (fin de bilan)'}</h2>
+        {mode !== 'admin' && <p className="text-xs text-gray-500 mt-0.5">Visible seulement par vous et l'organisme, jamais par le bénéficiaire.</p>}
+      </div>
+      <div className="divide-y divide-indigo-50">
+        {visibles.map(l => (
+          <div key={`${l.c.id}-${l.q.id}`} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-gray-900 break-words">{l.q.titre}{mode === 'accueil' ? ` — ${nomDe(l.c)}` : ''}</p>
+              <p className="text-xs text-gray-500">
+                {l.rep ? `Rempli le ${jour(l.rep.completed_at)}${mode === 'admin' && nomFormateur(l.rep.formateur_id) ? ` par ${nomFormateur(l.rep.formateur_id)}` : ''}`
+                  : l.fini ? 'Bilan terminé : à remplir' : 'À remplir à la fin du bilan (jour de la dernière séance)'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {l.rep && (
+                <button type="button" onClick={() => pdf(l)} aria-label={`Télécharger « ${l.q.titre} » en PDF`}
+                  className="text-xs font-bold text-violet-700 bg-violet-50 hover:bg-violet-100 px-3 py-1.5 rounded-lg border border-violet-100 flex items-center gap-1"><Download size={13} /> PDF</button>
+              )}
+              {!l.rep && l.fini && mode !== 'admin' && (
+                <button type="button" onClick={() => setARemplir(l)}
+                  className="text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 px-3 py-1.5 rounded-lg">Remplir</button>
+              )}
+              {!l.rep && l.fini && mode === 'admin' && <span className="text-xs font-bold text-amber-600 bg-amber-50 px-3 py-1.5 rounded-lg border border-amber-100">⏳ En attente du formateur</span>}
+              {!l.rep && !l.fini && <span className="text-xs font-bold text-gray-400 bg-gray-100 px-3 py-1.5 rounded-lg">🔒 Fin du bilan</span>}
+            </div>
+          </div>
+        ))}
+      </div>
+      {aRemplir && (
+        <QuestionnaireFillerModal questionnaire={aRemplir.q} onClose={() => setARemplir(null)} onSubmit={envoyer} />
+      )}
     </div>
   );
 };

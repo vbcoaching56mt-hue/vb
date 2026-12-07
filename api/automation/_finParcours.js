@@ -92,6 +92,17 @@ async function traiterFinParcours(o) {
     supabase.from('automation_logs').select('client_id, reference_type').eq('automation_setting_id', setting.id).in('client_id', ids),
   ]);
   const deja = new Set((logsRes.data || []).map(l => `${l.client_id}|${l.reference_type}`));
+  // 07/12/2026 : formulaires à remplir par le formateur en fin de bilan (metadata.pour_formateur_fin).
+  let formulairesFormateur = [], reponsesFormateur = [];
+  try {
+    const { data: fq } = await supabase.from('module_step_resources').select('id, titre, metadata')
+      .eq('type', 'questionnaire').eq('organisation_id', setting.organisation_id).is('module_id', null);
+    formulairesFormateur = (fq || []).filter(q => lireMeta(q.metadata).pour_formateur_fin === true);
+    if (formulairesFormateur.length) {
+      const { data: fr, error: frErr } = await supabase.from('questionnaires_formateur_reponses').select('client_id, questionnaire_id').in('client_id', ids);
+      if (!frErr) reponsesFormateur = fr || [];
+    }
+  } catch (_) { /* rien à rappeler */ }
   const ressources = ressRes.data || [];
   const groupes = ressources.filter(r => r.type === 'document_group' && r.document_group_id).map(r => r.document_group_id);
   let questionnairesGroupes = [];
@@ -144,6 +155,10 @@ async function traiterFinParcours(o) {
 
     // 2) Son formateur.
     const formateur = (formRes.data || []).find(f => String(f.id) === String(client.formateur_id));
+    const formulairesARemplir = formulairesFormateur
+      .filter(q => { const l = lireMeta(q.metadata).pour_formateur_modules; return !Array.isArray(l) || l.length === 0 || l.map(String).includes(String(client.module_id)); })
+      .filter(q => !reponsesFormateur.some(r => String(r.client_id) === String(client.id) && String(r.questionnaire_id) === String(q.id)))
+      .map(q => q.titre);
     if (formateur && formateur.email && !deja.has(`${client.id}|fin_parcours_formateur`)) {
       const nom = echapper(client.nom_complet || 'votre bénéficiaire');
       const corps = [
@@ -152,6 +167,8 @@ async function traiterFinParcours(o) {
         aSignerFormateur.length ? 'Documents de fin à signer de votre côté :' : "Vous n'avez aucun document de fin à signer pour ce parcours.",
         ...(aSignerFormateur.length ? [echapper(liste(aSignerFormateur, ''))] : []), '',
         aSignerFormateur.length ? 'Ils sont dans votre espace SkorUp, onglet « Docs Administratifs ».' : '',
+        ...(formulairesARemplir.length ? ['', 'Merci aussi de remplir pour ce bénéficiaire :', echapper(liste(formulairesARemplir, '')),
+          'Vous le trouvez sur votre accueil SkorUp, ou dans sa fiche, onglet « Questionnaires ».'] : []),
       ].join('\n').replace(/\n/g, '<br>');
       const sujet = `Fin de parcours de ${String(client.nom_complet || 'votre bénéficiaire').replace(/[\r\n]+/g, ' ')} : documents à signer`;
       const r = await envoyer({ from: expediteur, to: [formateur.email], subject: sujet, html: gabaritHtml(organisme && organisme.nom, corps, organisme && organisme.replyTo), ...(organisme && organisme.replyTo ? { reply_to: organisme.replyTo } : {}) });
