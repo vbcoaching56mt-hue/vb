@@ -23615,6 +23615,92 @@ function FinancesView({ supabase, currentOrgId, clients }) {
   );
 }
 
+// ─── 08/12/2026 : ÉVALUATION INTERNE DES CANDIDATS (onglet Prospects) ─────────────────────────────────
+// Seulement pour les organismes qui l'ont (organisations.evaluation_candidats, mis par le SQL
+// « evaluation_candidats » : VB Coaching). Un modèle peut être une « grille d'évaluation interne » (jamais
+// envoyée) ; un modèle envoyé aux candidats peut désigner la personne qui évalue (evaluateur_id) et la grille
+// (evaluation_template_id). Cette personne remplit la grille pour chaque candidat qui a répondu ; l'évaluation
+// est enregistrée par la fonction skorup_evaluer_candidat (avec une copie de la grille) et n'est jamais
+// montrée au candidat. L'administrateur la lit dans « Voir les réponses » (+ PDF).
+const texteReponseProspect = (rep) => (Array.isArray(rep) ? rep.join(', ') : (rep == null ? '' : String(rep)));
+function EvaluationCandidatModal({ supabase, envoi, template, grille, onClose, onSaved }) {
+  const questionsGrille = (grille && Array.isArray(grille.questions) && grille.questions.length ? grille.questions : (envoi.evaluation && envoi.evaluation.questions)) || [];
+  const [answers, setAnswers] = useState(() => ({ ...((envoi.evaluation && envoi.evaluation.reponses) || {}) }));
+  const [enregistrement, setEnregistrement] = useState(false);
+  const setA = (id, v) => setAnswers(prev => ({ ...prev, [id]: v }));
+  const basculer = (id, opt) => setAnswers(prev => { const cur = Array.isArray(prev[id]) ? prev[id] : []; return { ...prev, [id]: cur.includes(opt) ? cur.filter(o => o !== opt) : [...cur, opt] }; });
+  const manque = questionsGrille.filter(q => q.obligatoire === true && !(Array.isArray(answers[q.id]) ? answers[q.id].length : String(answers[q.id] || '').trim()));
+  const enregistrer = async () => {
+    if (manque.length) { toast.error('Répondez aux questions obligatoires (*).'); return; }
+    setEnregistrement(true);
+    const { error } = await supabase.rpc('skorup_evaluer_candidat', { p_envoi: envoi.id, p_reponses: answers });
+    setEnregistrement(false);
+    if (error) { toast.error("L'évaluation n'a pas pu être enregistrée : " + error.message); return; }
+    toast.success('✅ Évaluation enregistrée.');
+    onSaved && onSaved();
+  };
+  const questionsCandidat = (template && template.questions) || [];
+  return (
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[100] p-4">
+      <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="bg-amber-600 p-6 text-white relative shrink-0">
+          <h2 className="text-lg font-black pr-10">Évaluer {envoi.prenom} {envoi.nom}</h2>
+          <p className="text-amber-100 text-sm mt-1">{(template && template.titre) || 'Questionnaire'}{envoi.rempli_at ? ` · reçu le ${new Date(envoi.rempli_at).toLocaleDateString('fr-FR')}` : ''}</p>
+          <p className="text-amber-50 text-xs mt-1">🔒 Évaluation interne : jamais montrée au candidat.</p>
+          <button onClick={onClose} className="absolute top-5 right-5 w-8 h-8 flex items-center justify-center rounded-full bg-white/10 hover:bg-white/20" aria-label="Fermer">✕</button>
+        </div>
+        <div className="p-6 space-y-5 overflow-y-auto flex-1">
+          <details open={!envoi.evalue_at} className="rounded-2xl border border-gray-100 bg-gray-50">
+            <summary className="cursor-pointer select-none px-4 py-3 text-sm font-bold text-gray-700">Réponses du candidat</summary>
+            <div className="px-4 pb-4 space-y-3">
+              {questionsCandidat.length === 0 && <p className="text-gray-400 text-sm">Le questionnaire du candidat a été supprimé.</p>}
+              {questionsCandidat.map((q, qi) => (
+                <div key={q.id}>
+                  <p className="font-bold text-gray-900 text-sm mb-1"><span className="text-violet-500 font-black mr-1">{qi + 1}.</span>{q.text}</p>
+                  <p className="text-gray-600 text-sm bg-white rounded-xl p-2.5 break-words">{texteReponseProspect(envoi.reponses && envoi.reponses[q.id]) || <span className="text-gray-300 italic">Sans réponse</span>}</p>
+                </div>
+              ))}
+            </div>
+          </details>
+          <div className="space-y-4">
+            <p className="text-xs font-black text-amber-700 uppercase tracking-widest">Votre évaluation{grille && grille.titre ? ` — ${grille.titre}` : ''}</p>
+            {questionsGrille.length === 0 && <p className="text-sm text-amber-800 bg-amber-50 rounded-xl p-3">La grille d'évaluation n'existe plus : demandez à l'administrateur d'en choisir une dans le modèle.</p>}
+            {questionsGrille.map((q, qi) => (
+              <div key={q.id} className="space-y-1.5">
+                <p className="font-bold text-gray-900 text-sm"><span className="text-amber-600 font-black mr-1">{qi + 1}.</span>{q.text}{q.obligatoire === true && <span className="text-red-500"> *</span>}</p>
+                {q.type === 'text' ? (
+                  <textarea rows={3} value={answers[q.id] || ''} onChange={e => setA(q.id, e.target.value)}
+                    className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-400 resize-y" />
+                ) : (
+                  <div className="space-y-1">
+                    {(q.options || []).filter(o => String(o || '').trim()).map((opt, oi) => (
+                      <label key={oi} className="flex items-start gap-2 text-sm text-gray-700 cursor-pointer">
+                        {q.type === 'multiple'
+                          ? <input type="checkbox" checked={Array.isArray(answers[q.id]) && answers[q.id].includes(opt)} onChange={() => basculer(q.id, opt)} className="mt-0.5" />
+                          : <input type="radio" name={`ev-${q.id}`} checked={answers[q.id] === opt} onChange={() => setA(q.id, opt)} className="mt-0.5" />}
+                        <span className="break-words">{opt}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="p-4 border-t border-gray-100 shrink-0 flex flex-col sm:flex-row gap-2">
+          <button onClick={onClose} className="flex-1 py-2.5 rounded-xl border border-gray-200 text-gray-600 font-bold text-sm">Fermer</button>
+          {questionsGrille.length > 0 && grille && (
+            <button onClick={enregistrer} disabled={enregistrement}
+              className="flex-1 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-sm disabled:opacity-50">
+              {enregistrement ? 'Enregistrement…' : envoi.evalue_at ? "✓ Mettre à jour l'évaluation" : "✓ Enregistrer l'évaluation"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null, onCreerDossier = null }) {
   const isAdmin = userRole === 'admin';
   const [templates, setTemplates] = useState([]);
@@ -23651,6 +23737,15 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
   // --- Statistiques par modèle (demande utilisateur, 2026-09-22, usage Qualiopi) ---
   const [showStats, setShowStats] = useState(false);
   const [statsTemplateId, setStatsTemplateId] = useState('');
+
+  // --- Évaluation interne des candidats (08/12/2026, seulement si organisations.evaluation_candidats) ---
+  const [evalActive, setEvalActive] = useState(false);
+  const [staffListe, setStaffListe] = useState([]);
+  const [tInterne, setTInterne] = useState(false);
+  const [tEvaluateur, setTEvaluateur] = useState('');
+  const [tGrille, setTGrille] = useState('');
+  const [aEvaluer, setAEvaluer] = useState([]);
+  const [evaluant, setEvaluant] = useState(null);
 
   const fetchTemplates = async () => {
     if (!currentOrgId) return;
@@ -23708,12 +23803,20 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
     catch (_) { toast('Sélectionnez le lien et copiez-le (Ctrl+C).', { icon: '📋' }); }
   };
 
+  // 08/12/2026 : l'évaluation des candidats n'existe que pour les organismes qui l'ont (SQL « evaluation_candidats »).
+  const fetchEvalActive = async () => {
+    if (!currentOrgId) { setEvalActive(false); return; }
+    const { data, error } = await supabase.from('organisations').select('evaluation_candidats').eq('id', currentOrgId).maybeSingle();
+    setEvalActive(!error && !!data && data.evaluation_candidats === true);
+  };
+
   const fetchStaff = async () => {
     if (!currentOrgId) return;
     const { data, error } = await supabase
       .from('utilisateurs')
-      .select('id, nom')
+      .select('id, nom, role')
       .eq('organisation_id', currentOrgId);
+    if (!error && data) setStaffListe(data);
     if (!error && data) {
       const map = {};
       data.forEach(u => { map[u.id] = u.nom; });
@@ -23724,7 +23827,7 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
   useEffect(() => {
     (async () => {
       setLoading(true);
-      await Promise.all([fetchTemplates(), fetchEnvois(), fetchStaff(), fetchLiens()]);
+      await Promise.all([fetchTemplates(), fetchEnvois(), fetchStaff(), fetchLiens(), fetchEvalActive()]);
       setLoading(false);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -23734,7 +23837,19 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
   // leurs réponses apparaissent quand même dans la liste et les statistiques.
   // v3 : un modèle « supprimé, réponses gardées » (supprime_le) disparaît aussi ; ses réponses restent dans la liste.
   const modelesProspects = templates.filter(t => !t.source_ressource_id && !t.supprime_le);
-  const activeTemplates = modelesProspects.filter(t => t.actif);
+  const activeTemplates = modelesProspects.filter(t => t.actif && !t.interne); // 08/12/2026 : une grille interne ne s'envoie jamais
+  const grillesInternes = modelesProspects.filter(t => t.interne);
+  // Évaluation : les modèles dont JE suis la personne qui évalue, et les réponses de leurs candidats.
+  const modelesAEvaluerIds = evalActive && currentUserId != null
+    ? templates.filter(t => !t.interne && t.evaluateur_id != null && String(t.evaluateur_id) === String(currentUserId)).map(t => t.id).join(',')
+    : '';
+  const fetchAEvaluer = React.useCallback(async () => {
+    if (!modelesAEvaluerIds) { setAEvaluer([]); return; }
+    const { data, error } = await supabase.from('prospect_questionnaire_envois').select('*')
+      .in('template_id', modelesAEvaluerIds.split(',')).eq('statut', 'rempli').order('rempli_at', { ascending: false });
+    setAEvaluer(error ? [] : (data || []));
+  }, [modelesAEvaluerIds]); // eslint-disable-line react-hooks/exhaustive-deps
+  React.useEffect(() => { fetchAEvaluer(); }, [fetchAEvaluer]);
   const templateTitre = (id) => templates.find(t => t.id === id)?.titre || 'Modèle supprimé';
 
   // ── Statistiques par modèle — calculées ici, côté navigateur, à partir des envois déjà en
@@ -23831,6 +23946,34 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
     pdf.save(`questionnaire_${safeName}.pdf`);
   };
 
+  // 08/12/2026 : PDF de l'évaluation interne d'un candidat (document interne, jamais envoyé au candidat).
+  const telechargerEvaluationPdf = async (envoi) => {
+    const ev = envoi.evaluation || {};
+    const { jsPDF } = await import('jspdf');
+    const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+    const marginX = 50, maxWidth = 595.28 - 100, bas = 841.89 - 50;
+    let y = 60;
+    const ecrire = (texte, { taille = 10, gras = false, couleur = 60, apres = 6 } = {}) => {
+      pdf.setFont('helvetica', gras ? 'bold' : 'normal'); pdf.setFontSize(taille); pdf.setTextColor(couleur);
+      const lignes = pdf.splitTextToSize(String(texte || ''), maxWidth);
+      const hauteur = lignes.length * (taille + 5);
+      if (y + hauteur > bas) { pdf.addPage(); y = 60; }
+      pdf.text(lignes, marginX, y);
+      y += hauteur + apres;
+    };
+    ecrire(ev.titre || 'Évaluation du candidat', { taille: 16, gras: true, couleur: 20, apres: 10 });
+    ecrire(`Candidat : ${`${envoi.prenom || ''} ${envoi.nom || ''}`.trim()}`, { couleur: 40 });
+    ecrire(`Questionnaire rempli : ${templateTitre(envoi.template_id)}${envoi.rempli_at ? ` (le ${new Date(envoi.rempli_at).toLocaleDateString('fr-FR')})` : ''}`, { couleur: 40 });
+    ecrire(`Évaluation : ${staffById[envoi.evalue_par] ? `par ${staffById[envoi.evalue_par]} ` : ''}${envoi.evalue_at ? `le ${new Date(envoi.evalue_at).toLocaleDateString('fr-FR')}` : ''}`, { couleur: 40 });
+    ecrire('Document interne : ne pas transmettre au candidat.', { couleur: 140, apres: 20 });
+    (ev.questions || []).forEach((q, i) => {
+      ecrire(`${i + 1}. ${q.text || ''}`, { gras: true, couleur: 20, apres: 3 });
+      ecrire(texteReponseProspect((ev.reponses || {})[q.id]) || 'Sans réponse', { couleur: 80, apres: 14 });
+    });
+    const nomFichier = `${envoi.prenom || ''}_${envoi.nom || ''}`.trim().replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_-]/g, '') || 'candidat';
+    pdf.save(`evaluation_${nomFichier}.pdf`);
+  };
+
   // ── Constructeur de modèle (admin) — reprend le même schéma de questions que les
   //     questionnaires de module existants (text / single / multiple) ──
   // FIX (demande utilisateur, 2026-09-22) : "obligatoire" par défaut à false — une question de
@@ -23844,7 +23987,7 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
   const tUpdateOption = (qId, oi, val) => setTQuestions(prev => prev.map(q => q.id === qId ? { ...q, options: q.options.map((o, i) => i === oi ? val : o) } : q));
   const tRemoveOption = (qId, oi) => setTQuestions(prev => prev.map(q => q.id === qId ? { ...q, options: q.options.filter((_, i) => i !== oi) } : q));
 
-  const resetBuilder = () => { setTTitre(''); setTQuestions([]); setTMessageFin(''); setEditingTemplateId(null); setShowBuilder(false); };
+  const resetBuilder = () => { setTTitre(''); setTQuestions([]); setTMessageFin(''); setTInterne(false); setTEvaluateur(''); setTGrille(''); setEditingTemplateId(null); setShowBuilder(false); };
 
   const handleSaveTemplate = async () => {
     if (!tTitre.trim() || tQuestions.length === 0) return;
@@ -23853,15 +23996,31 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
     // 10/11/2026 : message de fin (colonne du SQL « liens_questionnaires ») ; sans ce SQL, on enregistre sans lui.
     const avecMessage = { message_fin: tMessageFin.trim() || null };
     const sansColonne = (err) => !!err && /message_fin/.test(err.message || '');
+    // 08/12/2026 : réglages d'évaluation, envoyés seulement si l'organisme a l'évaluation des candidats.
+    let avecEval = {};
+    if (evalActive) {
+      const evaluateur = !tInterne ? staffListe.find(s => String(s.id) === String(tEvaluateur)) : null;
+      if (evaluateur && !tGrille) { toast.error("Choisissez la grille d'évaluation."); setSavingTemplate(false); return; }
+      // Modèle existant qui devient une grille : on revérifie dans la base qu'il n'a jamais servi.
+      const avant = editingTemplateId ? templates.find(x => x.id === editingTemplateId) : null;
+      if (avant && tInterne && !avant.interne) {
+        const nb = await compterEnvois(avant);
+        if (nb === null || nb > 0) {
+          if (nb > 0) toast.error('Ce modèle a déjà été envoyé ou a déjà reçu des réponses : il ne peut pas devenir une grille interne.');
+          setSavingTemplate(false); return;
+        }
+      }
+      avecEval = { interne: !!tInterne, evaluateur_id: evaluateur ? evaluateur.id : null, evaluation_template_id: evaluateur ? tGrille : null };
+    }
     if (editingTemplateId) {
       const base = { titre: tTitre.trim(), questions: questionsPayload, updated_at: new Date().toISOString() };
-      let { error } = await supabase.from('prospect_questionnaire_templates').update({ ...base, ...avecMessage }).eq('id', editingTemplateId);
+      let { error } = await supabase.from('prospect_questionnaire_templates').update({ ...base, ...avecMessage, ...avecEval }).eq('id', editingTemplateId);
       if (sansColonne(error)) ({ error } = await supabase.from('prospect_questionnaire_templates').update(base).eq('id', editingTemplateId));
       if (error) { toast.error('Erreur mise à jour : ' + error.message); setSavingTemplate(false); return; }
       toast.success('Modèle mis à jour.');
     } else {
       const base = { titre: tTitre.trim(), questions: questionsPayload, organisation_id: currentOrgId, actif: true };
-      let { error } = await supabase.from('prospect_questionnaire_templates').insert([{ ...base, ...avecMessage }]);
+      let { error } = await supabase.from('prospect_questionnaire_templates').insert([{ ...base, ...avecMessage, ...avecEval }]);
       if (sansColonne(error)) ({ error } = await supabase.from('prospect_questionnaire_templates').insert([base]));
       if (error) { toast.error('Erreur création : ' + error.message); setSavingTemplate(false); return; }
       toast.success('Modèle créé.');
@@ -23874,6 +24033,9 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
   const handleEditTemplate = (t) => {
     setTTitre(t.titre || '');
     setTMessageFin(t.message_fin || '');
+    setTInterne(!!t.interne);
+    setTEvaluateur(t.evaluateur_id != null ? String(t.evaluateur_id) : '');
+    setTGrille(t.evaluation_template_id || '');
     setTQuestions((t.questions || []).map(q => ({ ...q, id: q.id || Date.now() + Math.random() })));
     setEditingTemplateId(t.id);
     setShowBuilder(true);
@@ -24146,6 +24308,54 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
                   ))}
                 </div>
               </div>
+              {evalActive && (
+                <div className="bg-white rounded-xl p-4 border border-amber-200 space-y-3">
+                  <p className="text-xs font-black text-amber-700 uppercase tracking-widest">Évaluation interne des candidats</p>
+                  {(() => {
+                    // Un modèle déjà envoyé ou qui a déjà des réponses ne peut pas devenir une grille interne.
+                    const dejaUtilise = !!editingTemplateId && !tInterne && envois.some(e => e.template_id === editingTemplateId);
+                    return (
+                      <>
+                        <label className={`flex items-start gap-2 select-none ${dejaUtilise ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                          <input type="checkbox" checked={tInterne} disabled={dejaUtilise} onChange={e => setTInterne(e.target.checked)}
+                            className="mt-0.5 w-4 h-4 rounded border-amber-300 text-amber-600 focus:ring-amber-400" />
+                          <span className="text-sm text-gray-700"><b>Ce modèle est une grille d'évaluation interne</b> : remplie par votre équipe, jamais envoyée ni montrée aux candidats.</span>
+                        </label>
+                        {dejaUtilise && <p className="text-[11px] text-gray-500 -mt-1">Impossible ici : ce modèle a déjà été envoyé ou a déjà reçu des réponses. Créez un nouveau modèle pour la grille.</p>}
+                      </>
+                    );
+                  })()}
+                  {!tInterne && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">Quand un candidat a répondu, il est évalué par</label>
+                        <select value={tEvaluateur} onChange={e => setTEvaluateur(e.target.value)}
+                          className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-400">
+                          <option value="">Personne (pas d'évaluation)</option>
+                          {staffListe.filter(s => s.role === 'formateur' || s.role === 'admin').map(s => (
+                            <option key={s.id} value={String(s.id)}>{s.nom || 'Sans nom'}{s.role === 'admin' ? ' (administrateur)' : ''}</option>
+                          ))}
+                        </select>
+                      </div>
+                      {tEvaluateur && (
+                        <div>
+                          <label className="block text-xs font-bold text-gray-600 mb-1">Avec la grille</label>
+                          {grillesInternes.filter(g => g.id !== editingTemplateId).length === 0 ? (
+                            <p className="text-xs text-amber-800 bg-amber-50 rounded-lg p-2">Aucune grille pour le moment : créez d'abord un « Nouveau modèle » en cochant « grille d'évaluation interne ».</p>
+                          ) : (
+                            <select value={tGrille} onChange={e => setTGrille(e.target.value)}
+                              className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-400">
+                              <option value="">Choisir la grille…</option>
+                              {grillesInternes.filter(g => g.id !== editingTemplateId).map(g => <option key={g.id} value={g.id}>{g.titre}</option>)}
+                            </select>
+                          )}
+                          <p className="text-[11px] text-gray-500 mt-1">Cette personne reçoit un e-mail à chaque réponse et remplit la grille dans son onglet Prospects. Le candidat ne la voit jamais.</p>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-black text-violet-700 uppercase tracking-widest mb-1.5">Message affiché après l'envoi des réponses</label>
                 <textarea rows={3} maxLength={1000} value={tMessageFin} onChange={e => setTMessageFin(e.target.value)}
@@ -24153,7 +24363,7 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
                   className="w-full p-3 bg-white border border-violet-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-violet-400 resize-none" />
                 <p className="text-[11px] text-violet-500 mt-1">Vu par la personne qui répond avec un lien à partager. Laissé vide : le texte ci-dessus.</p>
               </div>
-              <button onClick={handleSaveTemplate} disabled={!tTitre.trim() || tQuestions.length === 0 || savingTemplate}
+              <button onClick={handleSaveTemplate} disabled={!tTitre.trim() || tQuestions.length === 0 || savingTemplate || (evalActive && !tInterne && !!tEvaluateur && !tGrille)}
                 className="w-full bg-violet-700 hover:bg-violet-800 text-white font-black py-3 rounded-xl transition-all disabled:opacity-50">
                 {savingTemplate ? 'Enregistrement…' : editingTemplateId ? '✓ Mettre à jour le modèle' : '✓ Enregistrer le modèle'}
               </button>
@@ -24171,6 +24381,8 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
                     <div className="min-w-0">
                       <p className="font-bold text-gray-800 text-sm truncate">{t.titre}</p>
                       <p className="text-xs text-gray-400">{(t.questions || []).length} question{(t.questions || []).length > 1 ? 's' : ''} {!t.actif && '· Désactivé'}</p>
+                      {evalActive && t.interne && <span className="inline-block mt-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">🔒 Grille interne · jamais envoyée</span>}
+                      {evalActive && !t.interne && t.evaluateur_id != null && <span className="inline-block mt-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">📝 Évalué par {staffById[t.evaluateur_id] || '—'}</span>}
                     </div>
                   </div>
                   <div className="flex items-center shrink-0">
@@ -24276,6 +24488,37 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
         </div>
       )}
 
+      {/* ── Candidats à évaluer (08/12/2026) : seulement pour la personne choisie dans le modèle ── */}
+      {modelesAEvaluerIds && (
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-amber-200">
+          <h2 className="text-base font-bold text-gray-800">📝 Candidats à évaluer ({aEvaluer.filter(e => !e.evalue_at).length})</h2>
+          <p className="text-sm text-gray-500 mt-1 mb-4">Votre évaluation reste interne : seuls vous et l'administrateur la voyez, jamais le candidat.</p>
+          {aEvaluer.length === 0 ? (
+            <p className="text-gray-400 text-sm text-center py-4">Aucune réponse de candidat pour le moment.</p>
+          ) : (
+            <div className="space-y-2">
+              {aEvaluer.map(e => (
+                <div key={e.id} className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-gray-100">
+                  <div className="min-w-0">
+                    <p className="font-bold text-gray-800 text-sm break-words">{e.prenom} {e.nom}</p>
+                    <p className="text-xs text-gray-500">{templateTitre(e.template_id)}{e.rempli_at ? ` · reçu le ${new Date(e.rempli_at).toLocaleDateString('fr-FR')}` : ''}</p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {e.evalue_at
+                      ? <span className="text-xs font-black text-emerald-700 bg-emerald-50 px-2 py-1 rounded-full">Évalué le {new Date(e.evalue_at).toLocaleDateString('fr-FR')}</span>
+                      : <span className="text-xs font-black text-amber-700 bg-amber-50 px-2 py-1 rounded-full">À évaluer</span>}
+                    <button onClick={() => setEvaluant(e)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold ${e.evalue_at ? 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50' : 'bg-amber-600 text-white hover:bg-amber-700'}`}>
+                      {e.evalue_at ? 'Voir / modifier' : 'Évaluer'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Liste des envois ── */}
       <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100">
         <h2 className="text-base font-bold text-gray-800 mb-4">Questionnaires envoyés et reçus ({envois.length})</h2>
@@ -24311,6 +24554,9 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
                       {e.statut === 'rempli'
                         ? <span className="inline-flex items-center gap-1 text-xs font-black text-emerald-700 bg-emerald-50 px-2 py-1 rounded-full"><CheckCircle className="w-3 h-3" /> Rempli</span>
                         : <span className="inline-flex items-center gap-1 text-xs font-black text-amber-700 bg-amber-50 px-2 py-1 rounded-full"><Clock className="w-3 h-3" /> En attente</span>}
+                      {evalActive && e.statut === 'rempli' && (e.evalue_at || (templates.find(t => t.id === e.template_id) || {}).evaluateur_id != null) && (
+                        <span className={`block w-max mt-1 text-[11px] font-bold px-2 py-0.5 rounded-full ${e.evalue_at ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{e.evalue_at ? '📝 Évalué' : '📝 À évaluer'}</span>
+                      )}
                     </td>
                     <td className="py-3 text-right">
                       {e.statut === 'rempli' && (
@@ -24397,6 +24643,24 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
                   );
                 })}
                 {questions.length === 0 && <p className="text-gray-400 text-sm text-center py-6">Le modèle utilisé pour cet envoi a été supprimé — impossible d'afficher les questions.</p>}
+                {viewingEnvoi.evaluation && (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-3">
+                    <div>
+                      <p className="text-xs font-black text-amber-700 uppercase tracking-widest">🔒 Évaluation interne{viewingEnvoi.evaluation.titre ? ` — ${viewingEnvoi.evaluation.titre}` : ''}</p>
+                      <p className="text-xs text-amber-800 mt-0.5">{staffById[viewingEnvoi.evalue_par] ? `Par ${staffById[viewingEnvoi.evalue_par]}` : ''}{viewingEnvoi.evalue_at ? ` le ${new Date(viewingEnvoi.evalue_at).toLocaleDateString('fr-FR')}` : ''} · jamais montrée au candidat</p>
+                    </div>
+                    {(viewingEnvoi.evaluation.questions || []).map((q, qi) => (
+                      <div key={q.id}>
+                        <p className="font-bold text-gray-900 text-sm mb-1"><span className="text-amber-600 font-black mr-1">{qi + 1}.</span>{q.text}</p>
+                        <p className="text-gray-700 text-sm bg-white rounded-xl p-2.5 break-words">{texteReponseProspect((viewingEnvoi.evaluation.reponses || {})[q.id]) || <span className="text-gray-300 italic">Sans réponse</span>}</p>
+                      </div>
+                    ))}
+                    <button onClick={() => telechargerEvaluationPdf(viewingEnvoi)}
+                      className="w-full flex items-center justify-center gap-2 bg-amber-600 hover:bg-amber-700 text-white font-bold py-2 rounded-xl transition-all text-sm">
+                      <Download className="w-4 h-4" /> PDF de l'évaluation
+                    </button>
+                  </div>
+                )}
               </div>
               {(questions.length > 0 || onCreerDossier) && (
                 <div className="p-4 border-t border-gray-100 shrink-0 flex flex-col sm:flex-row gap-2">
@@ -24416,6 +24680,17 @@ function ProspectsView({ supabase, currentOrgId, userRole, currentUserId = null,
               )}
             </div>
           </div>
+        );
+      })()}
+
+      {/* ── Évaluation d'un candidat (08/12/2026) ── */}
+      {evaluant && (() => {
+        const tplCandidat = templates.find(t => t.id === evaluant.template_id) || null;
+        const grille = tplCandidat && tplCandidat.evaluation_template_id ? (templates.find(t => t.id === tplCandidat.evaluation_template_id) || null) : null;
+        return (
+          <EvaluationCandidatModal supabase={supabase} envoi={evaluant} template={tplCandidat} grille={grille}
+            onClose={() => setEvaluant(null)}
+            onSaved={async () => { setEvaluant(null); await Promise.all([fetchAEvaluer(), fetchEnvois()]); }} />
         );
       })()}
     </div>

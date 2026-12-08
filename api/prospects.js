@@ -159,13 +159,14 @@ async function handleEnvoyer(req, res) {
 
   const { data: template, error: templateErr } = await supabaseAdmin
     .from('prospect_questionnaire_templates')
-    .select('id, titre, actif, organisation_id')
+    .select('*') // 08/12/2026 : * pour lire « interne » (grille d'évaluation) sans casser avant le SQL
     .eq('id', templateId)
     .eq('organisation_id', organisationId)
     .maybeSingle();
   if (templateErr) throw templateErr;
   if (!template) return res.status(404).json({ error: 'Modèle de questionnaire introuvable dans cet organisme.' });
   if (!template.actif) return res.status(400).json({ error: 'Ce modèle de questionnaire est désactivé.' });
+  if (template.interne) return res.status(400).json({ error: 'Ce modèle est une grille d\'évaluation interne : il ne s\'envoie pas.' });
 
   const questionnaireToken = crypto.randomBytes(32).toString('base64url');
 
@@ -472,7 +473,7 @@ async function handleSoumettre(req, res) {
     .eq('token', t)
     .eq('statut', 'envoye')
     .gt('expire_at', new Date().toISOString())
-    .select('id')
+    .select('id, organisation_id, template_id, prenom, nom')
     .maybeSingle();
   if (updateErr) throw updateErr;
   if (!updated) {
@@ -488,6 +489,8 @@ async function handleSoumettre(req, res) {
     if (!fqMaj) return res.status(409).json({ error: 'Ce lien n\'est plus valable (déjà rempli ou expiré).' });
   }
 
+  // 08/12/2026 : évaluation interne des candidats → e-mail à la personne qui évalue (si le modèle en a une).
+  if (updated) await emailEvaluateur({ organisationId: updated.organisation_id, templateId: updated.template_id, envoi: updated });
   return res.status(200).json({ etat: 'rempli' });
 }
 
@@ -600,7 +603,7 @@ async function handleLireLien(req, res, l) {
   const trouve = await lienParJeton(l);
   if (!trouve) return res.status(404).json({ error: 'Lien invalide.' });
   const organisme = (await nomOrganisme(trouve.lien.organisation_id)) || '';
-  if (!trouve.lien.actif || !trouve.tpl.actif) return res.status(200).json({ etat: 'ferme', organisme });
+  if (!trouve.lien.actif || !trouve.tpl.actif || trouve.tpl.interne) return res.status(200).json({ etat: 'ferme', organisme }); // 08/12/2026 : grille interne → lien fermé
   return res.status(200).json({ etat: 'a_remplir', mode: 'lien', titre: trouve.tpl.titre, questions: trouve.tpl.questions || [], organisme });
 }
 
@@ -631,12 +634,48 @@ async function emailNouvelleReponse({ lien, tpl, envoi }) {
   } catch (_) { /* la réponse est enregistrée même si l'e-mail ne part pas */ }
 }
 
+// 08/12/2026 — ÉVALUATION INTERNE DES CANDIDATS (organismes avec organisations.evaluation_candidats, SQL
+// « evaluation_candidats » : VB Coaching). Quand un candidat a répondu à un modèle qui désigne une personne pour
+// l'évaluer (evaluateur_id), cette personne reçoit un e-mail. Aucune réponse du candidat dans l'e-mail.
+// Ne bloque jamais l'enregistrement de la réponse (colonnes absentes, e-mail impossible… : on ne fait rien).
+async function emailEvaluateur({ organisationId, templateId, envoi }) {
+  try {
+    if (!resendApiKey || !organisationId || !templateId) return;
+    const [orgRes, tplRes] = await Promise.all([
+      supabaseAdmin.from('organisations').select('evaluation_candidats').eq('id', organisationId).maybeSingle(),
+      supabaseAdmin.from('prospect_questionnaire_templates').select('titre, evaluateur_id, interne').eq('id', templateId).eq('organisation_id', organisationId).maybeSingle(),
+    ]);
+    const org = orgRes && !orgRes.error ? orgRes.data : null;
+    const tpl = tplRes && !tplRes.error ? tplRes.data : null;
+    if (!org || org.evaluation_candidats !== true || !tpl || tpl.interne || tpl.evaluateur_id == null) return;
+    const { data: ev, error: evErr } = await supabaseAdmin.from('utilisateurs').select('email, nom, role')
+      .eq('id', tpl.evaluateur_id).eq('organisation_id', organisationId).maybeSingle();
+    const a = String((ev && ev.email) || '').trim().toLowerCase();
+    if (evErr || !ev || !['admin', 'formateur'].includes(ev.role) || !EMAIL_RE.test(a)) return;
+    const qui = `${plainText(envoi && envoi.prenom, 100)} ${plainText(envoi && envoi.nom, 100)}`.trim() || 'Un candidat';
+    const html = `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
+    <div style="background:#7C3AED;color:white;padding:16px 24px;border-radius:12px 12px 0 0;font-size:18px;font-weight:bold;">SkorUp</div>
+    <div style="background:#f9fafb;padding:24px;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 12px 12px;">
+      <p style="color:#111827;font-size:14px;line-height:1.7;">Bonjour ${escapeHtml(plainText(ev.nom, 100))},</p>
+      <p style="color:#111827;font-size:14px;line-height:1.7;"><strong>${escapeHtml(qui)}</strong> a répondu au questionnaire « ${echappe(tpl.titre)} ».</p>
+      <p style="color:#111827;font-size:14px;line-height:1.7;">Merci de remplir votre évaluation : SkorUp, onglet <strong>Prospects</strong>, rubrique <strong>« Candidats à évaluer »</strong>. Elle reste interne : le candidat ne la voit jamais.</p>
+      <p style="text-align:center;margin:28px 0;"><a href="${APP_URL}/prospects" style="background:#D97706;color:white;text-decoration:none;padding:12px 24px;border-radius:8px;font-size:14px;font-weight:bold;display:inline-block;">Évaluer ce candidat</a></p>
+      <p style="color:#9ca3af;font-size:11px;">Vous recevez cet e-mail car votre organisme vous a choisi(e) pour évaluer les réponses à ce questionnaire.</p>
+    </div></div>`;
+    await fetchResend('https://api.resend.com/emails', {
+      method: 'POST', quota: { cle: `evaluation_candidat:${organisationId}`, limite: 40 },
+      headers: { 'Authorization': `Bearer ${resendApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: FROM_EMAIL, to: [a], subject: `Candidat à évaluer : ${plainText(qui, 120)}`, html }),
+    });
+  } catch (_) { /* la réponse du candidat est enregistrée même si l'e-mail ne part pas */ }
+}
+
 async function handleSoumettreLien(req, res, l) {
   const corps = req.body || {};
   const trouve = await lienParJeton(l);
   if (!trouve) return res.status(404).json({ error: 'Lien invalide.' });
   const { lien, tpl } = trouve;
-  if (!lien.actif || !tpl.actif) return res.status(409).json({ error: 'Ce questionnaire n\'est plus disponible.' });
+  if (!lien.actif || !tpl.actif || tpl.interne) return res.status(409).json({ error: 'Ce questionnaire n\'est plus disponible.' });
   // Piège à robots : un vrai visiteur ne voit pas ce champ. On fait comme si tout allait bien.
   if (String(corps.site || '').trim()) return res.status(200).json({ etat: 'rempli', message_fin: messageFin(tpl) });
   const id = corps.identite || {};
@@ -664,6 +703,7 @@ async function handleSoumettreLien(req, res, l) {
   }]).select('id, prenom, nom').single();
   if (insErr) throw insErr;
   await emailNouvelleReponse({ lien, tpl, envoi });
+  await emailEvaluateur({ organisationId: lien.organisation_id, templateId: tpl.id, envoi });
   return res.status(200).json({ etat: 'rempli', message_fin: messageFin(tpl) });
 }
 
