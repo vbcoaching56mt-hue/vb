@@ -8,7 +8,8 @@
 //     de ses documents de fin à signer ({{documents_fin}}) et des questionnaires de fin pas encore
 //     remplis ({{questionnaires_fin}}, ex. questionnaire de satisfaction) ;
 //   • à son formateur : un email « le parcours de X est terminé, documents de fin à signer ».
-// Une seule fois par bénéficiaire (automation_logs, reference_type 'fin_parcours' / 'fin_parcours_formateur').
+// Une seule fois par bénéficiaire (automation_logs, reference_type 'fin_parcours' / 'fin_parcours_formateur'),
+// sauf si le parcours a été prolongé après l'envoi (séance ajoutée ou décalée) : le mail repart à la nouvelle fin (11/12/2026).
 // Même règle de « parcours terminé » que l'application (isModuleCompletedForClient) : toutes les séances
 // du module actuel ont une date, et la plus tardive est la date visée.
 
@@ -89,9 +90,14 @@ async function traiterFinParcours(o) {
     moduleIds.length ? supabase.from('module_step_resources').select('id, titre, type, module_id, moment, document_group_id').in('module_id', moduleIds).eq('moment', 'fin') : Promise.resolve({ data: [] }),
     supabase.from('questionnaire_responses').select('client_id, questionnaire_id').in('client_id', ids),
     formateurIds.length ? supabase.from('utilisateurs').select('id, nom, email').in('id', formateurIds) : Promise.resolve({ data: [] }),
-    supabase.from('automation_logs').select('client_id, reference_type').eq('automation_setting_id', setting.id).in('client_id', ids),
+    supabase.from('automation_logs').select('client_id, reference_type, sent_at').eq('automation_setting_id', setting.id).in('client_id', ids),
   ]);
-  const deja = new Set((logsRes.data || []).map(l => `${l.client_id}|${l.reference_type}`));
+  // 11/12/2026 : un mail de fin déjà parti ne bloque que s'il a été envoyé APRÈS la dernière séance actuelle.
+  // Si une séance a été ajoutée ou décalée après l'envoi (parcours prolongé), le mail repart à la nouvelle fin.
+  const jourParis = (iso) => { try { return new Date(iso).toLocaleDateString('sv-SE', { timeZone: 'Europe/Paris' }); } catch (_) { return null; } };
+  const deja = new Set((logsRes.data || [])
+    .filter(l => { const j = l.sent_at ? jourParis(l.sent_at) : null; return !j || j >= dateVisee; })
+    .map(l => `${l.client_id}|${l.reference_type}`));
   // 07/12/2026 : formulaires à remplir par le formateur en fin de bilan (metadata.pour_formateur_fin).
   let formulairesFormateur = [], reponsesFormateur = [];
   try {
